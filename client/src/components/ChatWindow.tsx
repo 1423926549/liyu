@@ -1,0 +1,755 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCheck,
+  FolderOpen,
+  Image as ImageIcon,
+  MessageCircle,
+  Mic,
+  MoreHorizontal,
+  Phone,
+  Send,
+  Smile,
+  Square,
+  Trash2,
+  UploadCloud,
+  Video,
+} from 'lucide-react';
+import { getMediaUrl } from '../services/api.ts';
+import type { LocalMessage } from '../services/localDb.ts';
+import { useApp } from '../stores/AppContext.tsx';
+import { useCall } from '../stores/CallContext.tsx';
+import { Avatar, GroupAvatar } from './Avatar.tsx';
+import { EmojiPicker } from './EmojiPicker.tsx';
+import { FileMessageCard } from './FileMessageCard.tsx';
+import { GroupInfoDrawer } from './GroupInfoDrawer.tsx';
+import { ImageLightbox } from './ImageLightbox.tsx';
+import { VoiceMessageBubble } from './VoiceMessageBubble.tsx';
+
+function formatMsgTime(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatDayDivider(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const isToday =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (isToday) return `今天 ${formatMsgTime(ts)}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${formatMsgTime(ts)}`;
+}
+
+export const ChatWindow: React.FC = () => {
+  const {
+    token,
+    currentUser,
+    activeConversation,
+    messages,
+    friends,
+    groups,
+    sendTextMessage,
+    sendImageMessage,
+    sendVoiceMessage,
+    sendFileMessage,
+    retryFailedMessage,
+    showToast,
+  } = useApp();
+  const { startCall } = useCall();
+
+  const [draft, setDraft] = useState('');
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [uploadingHint, setUploadingHint] = useState<string | null>(null);
+  const [draggingOver, setDraggingOver] = useState(false);
+
+  // Voice recording state
+  const [recording, setRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+
+  const listEndRef = useRef<HTMLDivElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const recordStartTsRef = useRef<number>(0);
+  const discardRecordingRef = useRef<boolean>(false);
+
+  const stopRecordingCleanup = () => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    setRecording(false);
+    setRecordSeconds(0);
+  };
+
+  useEffect(() => {
+    setDrawerOpen(false);
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      discardRecordingRef.current = true;
+      mediaRecorderRef.current.stop();
+    }
+    stopRecordingCleanup();
+  }, [activeConversation?.convId]);
+
+  useEffect(() => {
+    return () => {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        discardRecordingRef.current = true;
+        mediaRecorderRef.current.stop();
+      }
+      stopRecordingCleanup();
+    };
+  }, []);
+
+  useEffect(() => {
+    listEndRef.current?.scrollIntoView({ behavior: 'auto' });
+  }, [messages.length, activeConversation?.convId]);
+
+  const friendAvatarMap = useMemo(() => {
+    const map = new Map<string, string | null>();
+    for (const f of friends) {
+      map.set(f.id, f.avatarMediaId ?? null);
+    }
+    return map;
+  }, [friends]);
+
+  const userDirectory = useMemo(() => {
+    const map = new Map<
+      string,
+      { nickname: string; avatarColor: string; avatarMediaId?: string | null }
+    >();
+    if (currentUser) {
+      map.set(currentUser.id, {
+        nickname: currentUser.nickname,
+        avatarColor: currentUser.avatarColor,
+        avatarMediaId: currentUser.avatarMediaId ?? null,
+      });
+    }
+    for (const f of friends) {
+      map.set(f.id, {
+        nickname: f.nickname,
+        avatarColor: f.avatarColor,
+        avatarMediaId: f.avatarMediaId ?? null,
+      });
+    }
+    for (const g of groups) {
+      for (const m of g.members) {
+        if (!map.has(m.userId)) {
+          map.set(m.userId, {
+            nickname: m.nickname,
+            avatarColor: m.avatarColor,
+            avatarMediaId: m.avatarMediaId ?? null,
+          });
+        }
+      }
+    }
+    return map;
+  }, [currentUser, friends, groups]);
+
+  const activeGroup = useMemo(() => {
+    if (!activeConversation || activeConversation.convType !== 'group') return null;
+    return groups.find((g) => g.id === activeConversation.targetId) ?? null;
+  }, [activeConversation, groups]);
+
+  if (!activeConversation || !currentUser || !token) {
+    return (
+      <div className="flex-1 h-full bg-[var(--wf-canvas)] flex flex-col items-center justify-center text-[var(--wf-text-muted)] select-none p-8">
+        <div className="w-12 h-12 rounded-2xl bg-[var(--wf-sidebar)] border border-[var(--wf-border)] flex items-center justify-center mb-3">
+          <MessageCircle className="w-6 h-6 text-[var(--wf-text-faint)]" />
+        </div>
+        <div className="text-sm font-semibold text-[var(--wf-text)]">
+          选择一个会话开始聊天
+        </div>
+        <div className="text-xs text-[var(--wf-text-muted)] mt-1">
+          从左侧列表选择联系人或群聊
+        </div>
+      </div>
+    );
+  }
+
+  const handleSend = async () => {
+    const text = draft;
+    if (!text.trim()) return;
+    setDraft('');
+    await sendTextMessage(text);
+    textareaRef.current?.focus();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void handleSend();
+    }
+  };
+
+  const handleUploadImage = async (file: File) => {
+    setUploadingHint('正在发送图片...');
+    try {
+      await sendImageMessage(file);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '图片发送失败');
+    } finally {
+      setUploadingHint(null);
+    }
+  };
+
+  const handleUploadAnyFile = async (file: File) => {
+    if (file.type.startsWith('image/')) {
+      await handleUploadImage(file);
+      return;
+    }
+    setUploadingHint(`正在发送文件 ${file.name}...`);
+    try {
+      await sendFileMessage(file);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '文件发送失败');
+    } finally {
+      setUploadingHint(null);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          void handleUploadImage(file);
+          return;
+        }
+      }
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    if (recording) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast('当前环境不支持麦克风录音');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : '';
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+
+      mediaStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+      discardRecordingRef.current = false;
+      recordStartTsRef.current = Date.now();
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        const shouldDiscard = discardRecordingRef.current;
+        const chunks = audioChunksRef.current;
+        const elapsedSec = Math.max(
+          1,
+          Math.round((Date.now() - recordStartTsRef.current) / 1000),
+        );
+        const mime = recorder.mimeType || 'audio/webm';
+        stopRecordingCleanup();
+
+        if (shouldDiscard || chunks.length === 0) return;
+        const blob = new Blob(chunks, { type: mime });
+        setUploadingHint('正在发送语音...');
+        void sendVoiceMessage(blob, elapsedSec)
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : '语音发送失败');
+          })
+          .finally(() => setUploadingHint(null));
+      };
+
+      recorder.start();
+      setRecording(true);
+      setRecordSeconds(0);
+
+      recordTimerRef.current = window.setInterval(() => {
+        const sec = Math.floor((Date.now() - recordStartTsRef.current) / 1000);
+        setRecordSeconds(sec);
+        if (sec >= 60 && mediaRecorderRef.current?.state === 'recording') {
+          mediaRecorderRef.current.stop();
+        }
+      }, 250);
+    } catch {
+      stopRecordingCleanup();
+      showToast('无法访问麦克风，请检查系统录音权限');
+    }
+  };
+
+  const cancelVoiceRecording = () => {
+    discardRecordingRef.current = true;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    } else {
+      stopRecordingCleanup();
+    }
+  };
+
+  const finishAndSendVoice = () => {
+    discardRecordingRef.current = false;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  const renderMessageItem = (msg: LocalMessage, index: number) => {
+    const prev = index > 0 ? messages[index - 1] : null;
+    const showTimeDivider = !prev || msg.createdAt - prev.createdAt > 5 * 60 * 1000;
+
+    if (msg.msgType === 'system') {
+      return (
+        <React.Fragment key={msg.clientMsgId}>
+          {showTimeDivider && (
+            <div className="text-center my-4">
+              <span className="text-[11px] text-[var(--wf-text-faint)]">
+                {formatDayDivider(msg.createdAt)}
+              </span>
+            </div>
+          )}
+          <div className="text-center my-2.5">
+            <span className="text-[11px] text-[var(--wf-text-muted)] bg-[var(--wf-sidebar)] px-3 py-1 rounded-full">
+              {msg.content}
+            </span>
+          </div>
+        </React.Fragment>
+      );
+    }
+
+    const senderInfo = userDirectory.get(msg.senderId) ?? {
+      nickname: msg.isMine ? currentUser.nickname : activeConversation.title,
+      avatarColor: msg.isMine ? currentUser.avatarColor : activeConversation.avatarColor,
+    };
+
+    let mediaMeta: { durationSec?: number; size?: number; fileName?: string } = {};
+    if (msg.mediaMetaJson) {
+      try {
+        mediaMeta = JSON.parse(msg.mediaMetaJson) as typeof mediaMeta;
+      } catch {
+        mediaMeta = {};
+      }
+    }
+
+    const imgUrl =
+      msg.msgType === 'image' && msg.mediaId ? getMediaUrl(msg.mediaId, token) : null;
+
+    return (
+      <React.Fragment key={msg.clientMsgId}>
+        {showTimeDivider && (
+          <div className="text-center my-4">
+            <span className="text-[11px] text-[var(--wf-text-faint)]">
+              {formatDayDivider(msg.createdAt)}
+            </span>
+          </div>
+        )}
+
+        <div
+          className={`flex items-start gap-2.5 my-3 ${
+            msg.isMine ? 'flex-row-reverse' : 'flex-row'
+          }`}
+        >
+          {!msg.isMine && (
+            <Avatar
+              name={senderInfo.nickname}
+              color={senderInfo.avatarColor}
+              avatarMediaId={senderInfo.avatarMediaId}
+              size="sm"
+            />
+          )}
+
+          <div
+            className={`max-w-[70%] flex flex-col ${
+              msg.isMine ? 'items-end' : 'items-start'
+            }`}
+          >
+            {activeConversation.convType === 'group' && !msg.isMine && (
+              <span className="text-[11px] text-[var(--wf-text-muted)] mb-1 px-0.5">
+                {senderInfo.nickname}
+              </span>
+            )}
+
+            <div className={`flex items-end gap-2 ${msg.isMine ? 'flex-row-reverse' : ''}`}>
+              {msg.msgType === 'image' && imgUrl ? (
+                <div
+                  onClick={() => setLightboxUrl(imgUrl)}
+                  className="rounded-2xl overflow-hidden border border-[var(--wf-border)] cursor-zoom-in"
+                >
+                  <img
+                    src={imgUrl}
+                    alt="图片消息"
+                    className="max-w-[240px] max-h-[240px] object-cover block"
+                  />
+                </div>
+              ) : msg.msgType === 'voice' && msg.mediaId ? (
+                <VoiceMessageBubble
+                  mediaId={msg.mediaId}
+                  token={token}
+                  durationSec={mediaMeta.durationSec}
+                  isMine={msg.isMine}
+                />
+              ) : msg.msgType === 'file' && msg.mediaId ? (
+                <FileMessageCard
+                  mediaId={msg.mediaId}
+                  token={token}
+                  fileName={mediaMeta.fileName || msg.content || '未命名文件'}
+                  size={mediaMeta.size}
+                  isMine={msg.isMine}
+                  onNotify={showToast}
+                  onError={showToast}
+                />
+              ) : (
+                <div
+                  className={`px-3.5 py-2.5 rounded-[18px] text-[13.5px] leading-[1.55] whitespace-pre-wrap break-words select-text ${
+                    msg.isMine
+                      ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)]'
+                      : 'bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]'
+                  }`}
+                >
+                  {msg.content}
+                </div>
+              )}
+
+              {/* Subtle timestamp + status beside bubble */}
+              <div className="shrink-0 mb-0.5 flex items-center gap-1 text-[10px] text-[var(--wf-text-faint)]">
+                {msg.isMine && msg.status === 'failed' ? (
+                  <button
+                    type="button"
+                    onClick={() => retryFailedMessage(msg)}
+                    title="发送失败，点击重发"
+                    className="text-[#EF4444] hover:opacity-80 cursor-pointer flex items-center gap-0.5 font-medium"
+                  >
+                    <AlertCircle className="w-3.5 h-3.5" />
+                    重发
+                  </button>
+                ) : (
+                  <>
+                    <span>{formatMsgTime(msg.createdAt)}</span>
+                    {msg.isMine && msg.status === 'sending' && <span>发送中</span>}
+                    {msg.isMine &&
+                      activeConversation.convType === 'direct' &&
+                      msg.status === 'sent' && <span>未读</span>}
+                    {msg.isMine &&
+                      activeConversation.convType === 'direct' &&
+                      msg.status === 'read' && (
+                        <span
+                          className="text-[var(--wf-accent)] inline-flex items-center gap-0.5"
+                          title="对方已读"
+                        >
+                          <CheckCheck className="w-3 h-3" />
+                        </span>
+                      )}
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </React.Fragment>
+    );
+  };
+
+  return (
+    <div
+      className="flex-1 h-full bg-[var(--wf-canvas)] flex relative overflow-hidden"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types.includes('Files')) {
+          e.preventDefault();
+          setDraggingOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDraggingOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDraggingOver(false);
+        const file = e.dataTransfer?.files?.[0];
+        if (file) void handleUploadAnyFile(file);
+      }}
+    >
+      <div className="flex-1 h-full flex flex-col min-w-0">
+        {/* Clean Header */}
+        <header className="h-[64px] px-6 border-b border-[var(--wf-border)] flex items-center justify-between shrink-0 bg-[var(--wf-canvas)]">
+          <div className="flex items-center gap-3 min-w-0">
+            {activeGroup ? (
+              <GroupAvatar members={activeGroup.members} size="sm" />
+            ) : (
+              <Avatar
+                name={activeConversation.title}
+                color={activeConversation.avatarColor}
+                avatarMediaId={friendAvatarMap.get(activeConversation.targetId)}
+                size="sm"
+              />
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-[15px] font-bold text-[var(--wf-text)] truncate">
+                  {activeConversation.title}
+                </h2>
+                {activeGroup && (
+                  <span className="text-[11px] text-[var(--wf-text-muted)]">
+                    ({activeGroup.members.length})
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-[var(--wf-text-muted)]">
+                {activeGroup ? '群聊' : '在线'}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setDrawerOpen((v) => !v)}
+            title="聊天详情"
+            className="w-8 h-8 rounded-full hover:bg-[var(--wf-sidebar)] flex items-center justify-center text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] cursor-pointer transition-colors"
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
+        </header>
+
+        {/* Message Feed */}
+        <div className="flex-1 overflow-y-auto px-7 py-4">
+          {messages.length === 0 ? (
+            <div className="h-full flex items-center justify-center text-xs text-[var(--wf-text-faint)]">
+              暂无聊天记录，打个招呼吧
+            </div>
+          ) : (
+            messages.map((m, idx) => renderMessageItem(m, idx))
+          )}
+          <div ref={listEndRef} />
+        </div>
+
+        {/* Minimal Pill Composer */}
+        <div className="px-6 pb-5 pt-2 shrink-0 bg-[var(--wf-canvas)]">
+          {recording ? (
+            <div className="bg-[var(--wf-mine-bg)] border border-[#B8DCFF] rounded-[24px] px-4 py-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#EF4444] animate-pulse" />
+                <span className="text-xs font-semibold text-[var(--wf-mine-text)] tabular-nums">
+                  正在录音 {recordSeconds}&Prime; / 60&Prime;
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={cancelVoiceRecording}
+                  className="px-3 py-1.5 rounded-full bg-white/80 hover:bg-white text-[var(--wf-text-muted)] hover:text-[#DC2626] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={finishAndSendVoice}
+                  className="px-4 py-1.5 rounded-full bg-[var(--wf-accent)] hover:bg-[var(--wf-accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  发送语音
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="bg-[var(--wf-input-bg)] focus-within:bg-white border border-[var(--wf-border)] focus-within:border-[var(--wf-accent)] rounded-[24px] px-3.5 py-2 flex flex-col gap-1 transition-colors">
+              <textarea
+                ref={textareaRef}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+                rows={2}
+                placeholder={
+                  uploadingHint ||
+                  '输入消息，Enter 发送，Shift+Enter 换行，支持粘贴或拖拽图片/文件'
+                }
+                className="w-full px-1.5 pt-1 bg-transparent resize-none text-[13.5px] text-[var(--wf-text)] placeholder:text-[var(--wf-text-faint)] focus:outline-none select-text"
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <div className="flex items-center gap-1 relative">
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setEmojiOpen((v) => !v)}
+                      title="表情"
+                      className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 flex items-center justify-center cursor-pointer"
+                    >
+                      <Smile className="w-[18px] h-[18px]" />
+                    </button>
+                    {emojiOpen && (
+                      <EmojiPicker
+                        onSelect={(emoji) => setDraft((d) => `${d}${emoji}`)}
+                        onClose={() => setEmojiOpen(false)}
+                      />
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={Boolean(uploadingHint)}
+                    onClick={() => imageInputRef.current?.click()}
+                    title="发送图片（支持 Ctrl+V 粘贴）"
+                    className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 disabled:opacity-50 flex items-center justify-center cursor-pointer"
+                  >
+                    <ImageIcon className="w-[18px] h-[18px]" />
+                  </button>
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/gif,image/webp"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void handleUploadImage(file);
+                      e.target.value = '';
+                    }}
+                  />
+
+                  <button
+                    type="button"
+                    disabled={Boolean(uploadingHint)}
+                    onClick={() => fileInputRef.current?.click()}
+                    title="发送文件（最大 25MB）"
+                    className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 disabled:opacity-50 flex items-center justify-center cursor-pointer"
+                  >
+                    <FolderOpen className="w-[17px] h-[17px]" />
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void handleUploadAnyFile(file);
+                      e.target.value = '';
+                    }}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => void startVoiceRecording()}
+                    title="按点击录制语音消息"
+                    className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 flex items-center justify-center cursor-pointer"
+                  >
+                    <Mic className="w-[17px] h-[17px]" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeConversation.convType !== 'direct') {
+                        showToast('暂仅支持一对一语音通话');
+                        return;
+                      }
+                      void startCall(
+                        {
+                          id: activeConversation.targetId,
+                          nickname: activeConversation.title,
+                          avatarColor: activeConversation.avatarColor,
+                          avatarMediaId: friendAvatarMap.get(activeConversation.targetId),
+                        },
+                        'audio',
+                      );
+                    }}
+                    title="语音通话"
+                    className={`w-8 h-8 rounded-full flex items-center justify-center ${
+                      activeConversation.convType === 'direct'
+                        ? 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 cursor-pointer'
+                        : 'text-[var(--wf-text-faint)] hover:bg-black/5 cursor-not-allowed'
+                    }`}
+                  >
+                    <Phone className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeConversation.convType !== 'direct') {
+                        showToast('暂仅支持一对一视频通话');
+                        return;
+                      }
+                      void startCall(
+                        {
+                          id: activeConversation.targetId,
+                          nickname: activeConversation.title,
+                          avatarColor: activeConversation.avatarColor,
+                          avatarMediaId: friendAvatarMap.get(activeConversation.targetId),
+                        },
+                        'video',
+                      );
+                    }}
+                    title="视频通话"
+                    className={`w-8 h-8 rounded-full flex items-center justify-center ${
+                      activeConversation.convType === 'direct'
+                        ? 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 cursor-pointer'
+                        : 'text-[var(--wf-text-faint)] hover:bg-black/5 cursor-not-allowed'
+                    }`}
+                  >
+                    <Video className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!draft.trim()}
+                  onClick={() => void handleSend()}
+                  className="px-4 py-1.5 rounded-full bg-[var(--wf-accent)] hover:bg-[var(--wf-accent-hover)] disabled:opacity-40 text-[var(--wf-accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  发送
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Drag & drop file overlay */}
+      {draggingOver && (
+        <div className="pointer-events-none absolute inset-4 z-30 rounded-2xl border-2 border-dashed border-[var(--wf-accent)] bg-[#F0F7FF]/90 flex flex-col items-center justify-center gap-2 text-[var(--wf-mine-text)]">
+          <UploadCloud className="w-9 h-9 text-[var(--wf-accent)]" />
+          <div className="text-sm font-semibold">松开立即发送图片或文件</div>
+        </div>
+      )}
+
+      {drawerOpen && (
+        <GroupInfoDrawer
+          conversation={activeConversation}
+          group={activeGroup}
+          onClose={() => setDrawerOpen(false)}
+        />
+      )}
+
+      {lightboxUrl && (
+        <ImageLightbox src={lightboxUrl} onClose={() => setLightboxUrl(null)} />
+      )}
+    </div>
+  );
+};

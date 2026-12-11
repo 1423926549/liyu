@@ -1,0 +1,16 @@
+{
+  "name": "weflow-wechat-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "WeFlow — WeChat-inspired Local-First desktop IM (Tauri 2 + React + Node.js SQLite/WS)",
+  "scripts": {
+    "dev:server": "npm.cmd --prefix server run dev",
+    "dev:client": "npm.cmd --prefix client run dev",
+    "dev:tauri": "npm.cmd --prefix client run tauri dev",
+    "build:server": "npm.cmd --prefix server run build",
+    "build:client": "npm.cmd --prefix client run build",
+    "test:server": "npm.cmd --prefix server test",
+    "test:rust": "cargo test --manifest-path client/src-tauri/Cargo.toml"
+  }
+}

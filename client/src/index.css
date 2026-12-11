@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+:root {
+  --wf-rail: #E9EFF6;
+  --wf-sidebar: #F4F7FA;
+  --wf-canvas: #FFFFFF;
+  --wf-card-active: #FFFFFF;
+  --wf-input-bg: #F5F7FA;
+  --wf-border: #E5EAF1;
+  --wf-text: #1E2633;
+  --wf-text-muted: #7B8798;
+  --wf-text-faint: #A4AFBE;
+  --wf-mine-bg: #D8EDFF;
+  --wf-mine-text: #143252;
+  --wf-peer-bg: #F3F5F8;
+  --wf-peer-text: #1E2633;
+  --wf-accent: #3B82F6;
+  --wf-accent-hover: #2563EB;
+  --wf-accent-text: #FFFFFF;
+  --wf-dot: #3B82F6;
+  --wf-scroll: rgba(123, 135, 152, 0.24);
+  --wf-scroll-hover: rgba(123, 135, 152, 0.42);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--wf-text);
+  background: var(--wf-canvas);
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--wf-scroll);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--wf-scroll-hover);
+}

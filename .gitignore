@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+**/dist/
+client/src-tauri/target/
+
+# Local SQLite & media runtime data
+server/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# Logs, temp & env
+tmp/
+logs/
+.env
+.env.*
+*.log
+*.key
+*.key.pub
+*.pass
