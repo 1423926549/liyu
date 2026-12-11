@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "梨语",
+  "productName": "Liyu",
   "version": "0.1.0",
   "identifier": "xyz.xiaolihua.liyu",
   "build": {
