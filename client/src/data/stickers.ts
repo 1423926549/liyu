@@ -117,10 +117,54 @@ export function parseStickerMessage(content: string): BuiltinSticker | null {
   return BUILTIN_STICKER_MAP.get(match[1]) ?? null;
 }
 
+export interface QuotedMessageRef {
+  sender: string;
+  preview: string;
+  clientMsgId?: string;
+}
+
+const QUOTE_PREFIX = '[liyu_quote:';
+
+export function encodeQuotedMessage(quote: QuotedMessageRef, body: string): string {
+  return `${QUOTE_PREFIX}${JSON.stringify(quote)}]\n${body}`;
+}
+
+export function parseQuotedMessage(content: string): {
+  quote: QuotedMessageRef | null;
+  body: string;
+} {
+  if (!content.startsWith(QUOTE_PREFIX)) {
+    return { quote: null, body: content };
+  }
+  const nlIdx = content.indexOf(']\n');
+  if (nlIdx === -1) {
+    return { quote: null, body: content };
+  }
+  const jsonPart = content.slice(QUOTE_PREFIX.length, nlIdx);
+  const body = content.slice(nlIdx + 2);
+  try {
+    const parsed = JSON.parse(jsonPart) as Partial<QuotedMessageRef>;
+    if (typeof parsed.sender === 'string' && typeof parsed.preview === 'string') {
+      return {
+        quote: {
+          sender: parsed.sender,
+          preview: parsed.preview,
+          clientMsgId: typeof parsed.clientMsgId === 'string' ? parsed.clientMsgId : undefined,
+        },
+        body,
+      };
+    }
+  } catch {
+    // ignore malformed quote payload
+  }
+  return { quote: null, body: content };
+}
+
 export function formatMessagePreview(content: string): string {
-  const sticker = parseStickerMessage(content);
+  const { body } = parseQuotedMessage(content);
+  const sticker = parseStickerMessage(body);
   if (sticker) return `[表情包 · ${sticker.label}]`;
-  return content;
+  return body;
 }
 
 export interface CustomSticker {

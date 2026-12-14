@@ -558,6 +558,11 @@ fn clear_unread(state: State<'_, LocalDbManager>, conv_id: String) -> Result<(),
 }
 
 #[tauri::command]
+fn delete_message(state: State<'_, LocalDbManager>, client_msg_id: String) -> Result<(), String> {
+    state.delete_message(&client_msg_id)
+}
+
+#[tauri::command]
 fn insert_or_update_message(
     state: State<'_, LocalDbManager>,
     msg: LocalMessage,
@@ -796,6 +801,7 @@ pub fn run() {
             upsert_conversation,
             list_conversations,
             clear_unread,
+            delete_message,
             insert_or_update_message,
             get_messages,
             update_message_ack,

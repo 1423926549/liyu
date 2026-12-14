@@ -2,6 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCheck,
+  Copy,
+  CornerUpLeft,
+  Download,
   FolderOpen,
   Image as ImageIcon,
   MessageCircle,
@@ -11,19 +14,26 @@ import {
   Send,
   Smile,
   Square,
+  Sticker,
   Trash2,
   UploadCloud,
   Video,
   X,
 } from 'lucide-react';
 import {
+  encodeQuotedMessage,
   encodeStickerMessage,
+  formatMessagePreview,
+  loadCustomStickers,
+  parseQuotedMessage,
   parseStickerMessage,
+  saveCustomStickers,
   type BuiltinSticker,
   type CustomSticker,
+  type QuotedMessageRef,
 } from '../data/stickers.ts';
 import { getMediaUrl } from '../services/api.ts';
-import type { LocalMessage } from '../services/localDb.ts';
+import { isTauriRuntime, localDb, type LocalMessage } from '../services/localDb.ts';
 import { useApp } from '../stores/AppContext.tsx';
 import { useCall } from '../stores/CallContext.tsx';
 import { Avatar, GroupAvatar } from './Avatar.tsx';
@@ -64,6 +74,7 @@ export const ChatWindow: React.FC = () => {
     sendVoiceMessage,
     sendFileMessage,
     retryFailedMessage,
+    deleteLocalMessage,
     showToast,
   } = useApp();
   const { startCall } = useCall();
@@ -72,6 +83,16 @@ export const ChatWindow: React.FC = () => {
   const [pendingImages, setPendingImages] = useState<
     Array<{ id: string; file: File; previewUrl: string }>
   >([]);
+  const [quotedMsg, setQuotedMsg] = useState<QuotedMessageRef | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    msg: LocalMessage;
+    senderName: string;
+    imgUrl: string | null;
+    mediaMeta: { mimeType?: string; durationSec?: number; size?: number; fileName?: string };
+  } | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -125,6 +146,8 @@ export const ChatWindow: React.FC = () => {
 
   useEffect(() => {
     setDrawerOpen(false);
+    setQuotedMsg(null);
+    setContextMenu(null);
     setPendingImages((prev) => {
       for (const item of prev) URL.revokeObjectURL(item.previewUrl);
       return [];
@@ -135,6 +158,18 @@ export const ChatWindow: React.FC = () => {
     }
     stopRecordingCleanup();
   }, [activeConversation?.convId]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setContextMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [contextMenu]);
 
   useEffect(() => {
     return () => {
@@ -228,13 +263,18 @@ export const ChatWindow: React.FC = () => {
     if (uploadingHint) return;
     const text = draft;
     const imagesToSend = pendingImages;
+    const quoteToSend = quotedMsg;
     if (!text.trim() && imagesToSend.length === 0) return;
 
     setDraft('');
     setPendingImages([]);
+    setQuotedMsg(null);
 
     if (text.trim()) {
-      await sendTextMessage(text);
+      const payloadText = quoteToSend
+        ? encodeQuotedMessage(quoteToSend, text.trim())
+        : text;
+      await sendTextMessage(payloadText);
     }
 
     if (imagesToSend.length > 0) {
@@ -269,11 +309,158 @@ export const ChatWindow: React.FC = () => {
       void handleSend();
       return;
     }
+    if (e.key === 'Escape' && quotedMsg && !emojiOpen && !contextMenu) {
+      e.preventDefault();
+      setQuotedMsg(null);
+      return;
+    }
     if (e.key === 'Backspace' && draft === '' && pendingImages.length > 0) {
       e.preventDefault();
       const last = pendingImages[pendingImages.length - 1];
       if (last) removePendingImage(last.id);
     }
+  };
+
+  const scrollToMessage = (clientMsgId?: string) => {
+    if (!clientMsgId) return;
+    const el = document.querySelector(`[data-msg-id="${CSS.escape(clientMsgId)}"]`);
+    if (!el) {
+      showToast('原消息不在当前加载范围内');
+      return;
+    }
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMsgId(clientMsgId);
+    window.setTimeout(() => {
+      setHighlightedMsgId((cur) => (cur === clientMsgId ? null : cur));
+    }, 1500);
+  };
+
+  const handleCopyMenuAction = async () => {
+    if (!contextMenu) return;
+    const { msg, imgUrl, mediaMeta } = contextMenu;
+    setContextMenu(null);
+
+    if (msg.msgType === 'image' && imgUrl) {
+      try {
+        const res = await fetch(imgUrl);
+        const blob = await res.blob();
+        const bmp = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('无法读取图片画布');
+        ctx.drawImage(bmp, 0, 0);
+        const pngBlob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, 'image/png'),
+        );
+        if (!pngBlob || typeof ClipboardItem === 'undefined') {
+          throw new Error('当前环境不支持复制图片');
+        }
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+        showToast('图片已复制到剪贴板');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '复制图片失败，可尝试保存图片');
+      }
+      return;
+    }
+
+    const textToCopy =
+      msg.msgType === 'file'
+        ? mediaMeta.fileName || msg.content
+        : parseQuotedMessage(msg.content).body;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      showToast('已复制');
+    } catch {
+      showToast('复制失败');
+    }
+  };
+
+  const handleQuoteMenuAction = () => {
+    if (!contextMenu) return;
+    const { msg, senderName, mediaMeta } = contextMenu;
+    setContextMenu(null);
+
+    let preview = '';
+    if (msg.msgType === 'image') {
+      preview = '[图片]';
+    } else if (msg.msgType === 'voice') {
+      preview = '[语音]';
+    } else if (msg.msgType === 'file') {
+      preview = `[文件] ${mediaMeta.fileName || msg.content || '附件'}`;
+    } else {
+      preview = formatMessagePreview(msg.content).replace(/\s+/g, ' ').trim();
+      if (preview.length > 80) preview = `${preview.slice(0, 80)}...`;
+    }
+
+    setQuotedMsg({
+      sender: senderName,
+      preview: preview || '[消息]',
+      clientMsgId: msg.clientMsgId,
+    });
+    focusTextarea();
+  };
+
+  const handleSaveImageMenuAction = async () => {
+    if (!contextMenu || !contextMenu.imgUrl) return;
+    const { imgUrl, mediaMeta } = contextMenu;
+    setContextMenu(null);
+    const fileName = mediaMeta.fileName || `liyu_image_${Date.now()}.png`;
+    try {
+      const res = await fetch(imgUrl);
+      if (!res.ok) throw new Error('保存图片失败');
+      const blob = await res.blob();
+      if (isTauriRuntime()) {
+        const dataBase64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('读取图片失败'));
+          reader.readAsDataURL(blob);
+        });
+        const savedPath = await localDb.saveFileToStorage(fileName, dataBase64);
+        showToast(`图片已保存至 ${savedPath}`);
+      } else {
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = objUrl;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(objUrl);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存图片失败');
+    }
+  };
+
+  const handleAddStickerMenuAction = () => {
+    if (!contextMenu || !contextMenu.msg.mediaId) return;
+    const { msg, mediaMeta } = contextMenu;
+    setContextMenu(null);
+    const existing = loadCustomStickers();
+    if (existing.some((s) => s.mediaId === msg.mediaId)) {
+      showToast('已在我的表情包中');
+      return;
+    }
+    const item: CustomSticker = {
+      id: `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      mediaId: msg.mediaId!,
+      mimeType: mediaMeta.mimeType || 'image/png',
+      size: mediaMeta.size || 0,
+      fileName: mediaMeta.fileName || 'sticker.png',
+      createdAt: Date.now(),
+    };
+    saveCustomStickers([item, ...existing]);
+    showToast('已添加到我的表情包');
+  };
+
+  const handleDeleteMenuAction = async () => {
+    if (!contextMenu) return;
+    const targetId = contextMenu.msg.clientMsgId;
+    setContextMenu(null);
+    await deleteLocalMessage(targetId);
   };
 
   const handleUploadImage = async (file: File) => {
@@ -339,7 +526,12 @@ export const ChatWindow: React.FC = () => {
   };
 
   const handleSendBuiltinSticker = async (sticker: BuiltinSticker) => {
-    await sendTextMessage(encodeStickerMessage(sticker.id));
+    const rawSticker = encodeStickerMessage(sticker.id);
+    const quoteToSend = quotedMsg;
+    if (quoteToSend) setQuotedMsg(null);
+    await sendTextMessage(
+      quoteToSend ? encodeQuotedMessage(quoteToSend, rawSticker) : rawSticker,
+    );
     focusTextarea();
   };
 
@@ -460,7 +652,7 @@ export const ChatWindow: React.FC = () => {
       avatarColor: msg.isMine ? currentUser.avatarColor : activeConversation.avatarColor,
     };
 
-    let mediaMeta: { durationSec?: number; size?: number; fileName?: string } = {};
+    let mediaMeta: { mimeType?: string; durationSec?: number; size?: number; fileName?: string } = {};
     if (msg.mediaMetaJson) {
       try {
         mediaMeta = JSON.parse(msg.mediaMetaJson) as typeof mediaMeta;
@@ -471,6 +663,22 @@ export const ChatWindow: React.FC = () => {
 
     const imgUrl =
       msg.msgType === 'image' && msg.mediaId ? getMediaUrl(msg.mediaId, token) : null;
+
+    const openMsgContextMenu = (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        msg,
+        senderName: senderInfo.nickname,
+        imgUrl,
+        mediaMeta,
+      });
+    };
+
+    const { quote: parsedQuote, body: textBody } =
+      msg.msgType === 'text' ? parseQuotedMessage(msg.content) : { quote: null, body: msg.content };
 
     return (
       <React.Fragment key={msg.clientMsgId}>
@@ -483,9 +691,10 @@ export const ChatWindow: React.FC = () => {
         )}
 
         <div
-          className={`flex items-start gap-2.5 my-3 ${
-            msg.isMine ? 'flex-row-reverse' : 'flex-row'
-          }`}
+          data-msg-id={msg.clientMsgId}
+          className={`flex items-start gap-2.5 my-3 rounded-2xl transition-colors ${
+            highlightedMsgId === msg.clientMsgId ? 'bg-[var(--wf-accent)]/10 p-1 -m-1' : ''
+          } ${msg.isMine ? 'flex-row-reverse' : 'flex-row'}`}
         >
           {!msg.isMine && (
             <Avatar
@@ -508,51 +717,53 @@ export const ChatWindow: React.FC = () => {
             )}
 
             <div className={`flex items-end gap-2 ${msg.isMine ? 'flex-row-reverse' : ''}`}>
-              {msg.msgType === 'image' && imgUrl ? (
-                <div
-                  onClick={() => setLightboxUrl(imgUrl)}
-                  className="rounded-2xl overflow-hidden border border-[var(--wf-border)] cursor-zoom-in"
-                >
-                  <img
-                    src={imgUrl}
-                    alt="图片消息"
-                    className="max-w-[240px] max-h-[240px] object-cover block"
+              <div onContextMenu={openMsgContextMenu}>
+                {msg.msgType === 'image' && imgUrl ? (
+                  <div
+                    onClick={() => setLightboxUrl(imgUrl)}
+                    className="rounded-2xl overflow-hidden border border-[var(--wf-border)] cursor-zoom-in"
+                  >
+                    <img
+                      src={imgUrl}
+                      alt="图片消息"
+                      className="max-w-[240px] max-h-[240px] object-cover block"
+                    />
+                  </div>
+                ) : msg.msgType === 'voice' && msg.mediaId ? (
+                  <VoiceMessageBubble
+                    mediaId={msg.mediaId}
+                    token={token}
+                    durationSec={mediaMeta.durationSec}
+                    isMine={msg.isMine}
                   />
-                </div>
-              ) : msg.msgType === 'voice' && msg.mediaId ? (
-                <VoiceMessageBubble
-                  mediaId={msg.mediaId}
-                  token={token}
-                  durationSec={mediaMeta.durationSec}
-                  isMine={msg.isMine}
-                />
-              ) : msg.msgType === 'file' && msg.mediaId ? (
-                <FileMessageCard
-                  mediaId={msg.mediaId}
-                  token={token}
-                  fileName={mediaMeta.fileName || msg.content || '未命名文件'}
-                  size={mediaMeta.size}
-                  isMine={msg.isMine}
-                  onNotify={showToast}
-                  onError={showToast}
-                />
-              ) : (() => {
-                  const sticker = parseStickerMessage(msg.content);
-                  if (sticker) {
-                    return <StickerArt sticker={sticker} size="lg" />;
-                  }
-                  return (
-                    <div
-                      className={`px-3.5 py-2.5 rounded-[18px] text-[13.5px] leading-[1.55] whitespace-pre-wrap break-words select-text ${
-                        msg.isMine
-                          ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)]'
-                          : 'bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]'
-                      }`}
-                    >
-                      {msg.content}
-                    </div>
-                  );
-                })()}
+                ) : msg.msgType === 'file' && msg.mediaId ? (
+                  <FileMessageCard
+                    mediaId={msg.mediaId}
+                    token={token}
+                    fileName={mediaMeta.fileName || msg.content || '未命名文件'}
+                    size={mediaMeta.size}
+                    isMine={msg.isMine}
+                    onNotify={showToast}
+                    onError={showToast}
+                  />
+                ) : (() => {
+                    const sticker = parseStickerMessage(textBody);
+                    if (sticker) {
+                      return <StickerArt sticker={sticker} size="lg" />;
+                    }
+                    return (
+                      <div
+                        className={`px-3.5 py-2.5 rounded-[18px] text-[13.5px] leading-[1.55] whitespace-pre-wrap break-words select-text ${
+                          msg.isMine
+                            ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)]'
+                            : 'bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]'
+                        }`}
+                      >
+                        {textBody}
+                      </div>
+                    );
+                  })()}
+              </div>
 
               {/* Subtle timestamp + status beside bubble */}
               <div className="shrink-0 mb-0.5 flex items-center gap-1 text-[10px] text-[var(--wf-text-faint)]">
@@ -587,6 +798,18 @@ export const ChatWindow: React.FC = () => {
                 )}
               </div>
             </div>
+
+            {parsedQuote && (
+              <button
+                type="button"
+                onClick={() => scrollToMessage(parsedQuote.clientMsgId)}
+                className="mt-1 px-2.5 py-1.5 rounded-xl bg-[#EEF2F6] hover:bg-[#E2E8F0] text-[11px] text-[#475569] text-left max-w-full line-clamp-2 cursor-pointer transition-colors"
+                title="点击定位原消息"
+              >
+                <span className="font-medium text-[#334155]">{parsedQuote.sender}：</span>
+                <span>{parsedQuote.preview}</span>
+              </button>
+            )}
           </div>
         </div>
       </React.Fragment>
@@ -656,7 +879,12 @@ export const ChatWindow: React.FC = () => {
         </header>
 
         {/* Message Feed */}
-        <div className="flex-1 overflow-y-auto px-7 py-4">
+        <div
+          className="flex-1 overflow-y-auto px-7 py-4"
+          onScroll={() => {
+            if (contextMenu) setContextMenu(null);
+          }}
+        >
           {messages.length === 0 ? (
             <div className="h-full flex items-center justify-center text-xs text-[var(--wf-text-faint)]">
               暂无聊天记录，打个招呼吧
@@ -739,6 +967,29 @@ export const ChatWindow: React.FC = () => {
                 }
                 className="w-full px-1.5 pt-1 bg-transparent resize-none text-[13.5px] text-[var(--wf-text)] placeholder:text-[var(--wf-text-faint)] focus:outline-none select-text"
               />
+
+              {quotedMsg && (
+                <div className="mx-1 mb-0.5 px-2.5 py-1.5 rounded-xl bg-[var(--wf-sidebar)] border border-[var(--wf-border)] flex items-center justify-between gap-2 text-[11px] text-[var(--wf-text-muted)]">
+                  <div className="min-w-0 flex items-center gap-1 truncate">
+                    <CornerUpLeft className="w-3 h-3 shrink-0 text-[var(--wf-accent)]" />
+                    <span className="truncate">
+                      <span className="font-medium text-[var(--wf-text)]">{quotedMsg.sender}：</span>
+                      {quotedMsg.preview}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuotedMsg(null);
+                      focusTextarea();
+                    }}
+                    title="取消引用"
+                    className="w-4 h-4 rounded-full hover:bg-black/10 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
 
               <div className="flex items-center justify-between pt-1">
                 <div className="flex items-center gap-1 relative">
@@ -901,6 +1152,82 @@ export const ChatWindow: React.FC = () => {
 
       {lightboxUrl && (
         <ImageLightbox src={lightboxUrl} onClose={() => setLightboxUrl(null)} />
+      )}
+
+      {contextMenu && (
+        <>
+          <div
+            className="fixed inset-0 z-40"
+            onClick={() => setContextMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setContextMenu(null);
+            }}
+          />
+          <div
+            className="fixed z-50 w-40 bg-white border border-[var(--wf-border)] rounded-xl shadow-[0_12px_32px_rgba(15,23,42,0.14)] py-1.5 text-xs select-none"
+            style={{
+              left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 172)),
+              top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 220)),
+            }}
+          >
+            {(contextMenu.msg.msgType === 'text' ||
+              contextMenu.msg.msgType === 'file' ||
+              contextMenu.msg.msgType === 'image') &&
+              !parseStickerMessage(parseQuotedMessage(contextMenu.msg.content).body) && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyMenuAction()}
+                  className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+                  <span>{contextMenu.msg.msgType === 'image' ? '复制图片' : '复制'}</span>
+                </button>
+              )}
+
+            <button
+              type="button"
+              onClick={handleQuoteMenuAction}
+              className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+            >
+              <CornerUpLeft className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              <span>引用</span>
+            </button>
+
+            {contextMenu.msg.msgType === 'image' && contextMenu.imgUrl && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveImageMenuAction()}
+                  className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+                  <span>保存图片</span>
+                </button>
+                {contextMenu.msg.mediaId && (
+                  <button
+                    type="button"
+                    onClick={handleAddStickerMenuAction}
+                    className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+                  >
+                    <Sticker className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+                    <span>添加到表情包</span>
+                  </button>
+                )}
+              </>
+            )}
+
+            <div className="my-1 border-t border-[var(--wf-border)]" />
+            <button
+              type="button"
+              onClick={() => void handleDeleteMenuAction()}
+              className="w-full px-3 py-1.5 hover:bg-[#FEF2F2] text-[#DC2626] flex items-center gap-2 text-left cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>删除</span>
+            </button>
+          </div>
+        </>
       )}
     </div>
   );

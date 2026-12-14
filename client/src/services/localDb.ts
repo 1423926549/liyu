@@ -300,6 +300,32 @@ export const localDb = {
     writeBrowserStore(store);
   },
 
+  async deleteMessage(clientMsgId: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke('delete_message', { clientMsgId });
+    }
+    const store = readBrowserStore();
+    const removed = store.messages.find((m) => m.clientMsgId === clientMsgId);
+    store.messages = store.messages.filter((m) => m.clientMsgId !== clientMsgId);
+    if (removed && store.conversations[removed.convId]) {
+      const remaining = store.messages
+        .filter((m) => m.convId === removed.convId)
+        .sort((a, b) => a.createdAt - b.createdAt);
+      const last = remaining[remaining.length - 1];
+      store.conversations[removed.convId].lastMsgPreview = last
+        ? last.msgType === 'image'
+          ? '[图片]'
+          : last.msgType === 'voice'
+          ? '[语音]'
+          : last.msgType === 'file'
+          ? `[文件] ${last.content}`
+          : last.content
+        : '';
+      store.conversations[removed.convId].lastMsgTime = last ? last.createdAt : 0;
+    }
+    writeBrowserStore(store);
+  },
+
   async replaceContacts(contacts: LocalContact[]): Promise<void> {
     if (isTauriRuntime()) {
       return invoke('replace_contacts', { contacts });

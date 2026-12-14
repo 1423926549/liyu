@@ -72,6 +72,7 @@ interface AppContextValue {
   sendVoiceMessage: (blob: Blob, durationSec: number) => Promise<void>;
   sendFileMessage: (file: File) => Promise<void>;
   retryFailedMessage: (msg: LocalMessage) => Promise<void>;
+  deleteLocalMessage: (clientMsgId: string) => Promise<void>;
   refreshDirectory: () => Promise<void>;
   refreshStorageStats: () => Promise<void>;
   respondFriendRequest: (reqId: string, action: 'accept' | 'reject') => Promise<void>;
@@ -926,6 +927,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setHasMomentUpdates(false);
   }, []);
 
+  const deleteLocalMessage = useCallback(
+    async (clientMsgId: string) => {
+      await localDb.deleteMessage(clientMsgId);
+      await reloadLocalConversationsAndMessages();
+      showToast('消息已删除');
+    },
+    [reloadLocalConversationsAndMessages, showToast],
+  );
+
   const value: AppContextValue = {
     token,
     currentUser,
@@ -958,6 +968,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sendVoiceMessage,
     sendFileMessage,
     retryFailedMessage,
+    deleteLocalMessage,
     refreshDirectory,
     refreshStorageStats,
     respondFriendRequest,

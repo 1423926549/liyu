@@ -106,6 +106,30 @@ impl Default for LocalDbManager {
     }
 }
 
+fn format_db_preview(msg_type: &str, content: &str) -> String {
+    match msg_type {
+        "image" => "[图片]".to_string(),
+        "voice" => "[语音]".to_string(),
+        "file" => format!("[文件] {content}"),
+        _ => {
+            let body = if content.starts_with("[liyu_quote:") {
+                if let Some(idx) = content.find("]\n") {
+                    &content[idx + 2..]
+                } else {
+                    content
+                }
+            } else {
+                content
+            };
+            if body.starts_with("[liyu_sticker:") && body.ends_with(']') {
+                "[表情包]".to_string()
+            } else {
+                body.to_string()
+            }
+        }
+    }
+}
+
 impl LocalDbManager {
     pub fn new() -> Self {
         Self {
@@ -335,18 +359,7 @@ impl LocalDbManager {
                     .map_err(|e| e.to_string())?;
             }
 
-            let preview = match msg.msg_type.as_str() {
-                "image" => "[图片]".to_string(),
-                "voice" => "[语音]".to_string(),
-                "file" => format!("[文件] {}", msg.content),
-                _ => {
-                    if msg.content.starts_with("[liyu_sticker:") && msg.content.ends_with(']') {
-                        "[表情包]".to_string()
-                    } else {
-                        msg.content.clone()
-                    }
-                }
-            };
+            let preview = format_db_preview(&msg.msg_type, &msg.content);
             let title = conv_title.unwrap_or_else(|| msg.target_id.clone());
             let avatar_color = conv_avatar_color.unwrap_or_else(|| "#07C160".to_string());
             let unread_delta: i64 = if inserted_new && increment_unread { 1 } else { 0 };
@@ -506,6 +519,59 @@ impl LocalDbManager {
                     params![conv_id, up_to_ts],
                 )
                 .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_message(&self, client_msg_id: &str) -> Result<(), String> {
+        self.with_db(|udb| {
+            let conv_id: Option<String> = udb
+                .conn
+                .query_row(
+                    "SELECT conv_id FROM messages WHERE client_msg_id = ?1 LIMIT 1",
+                    params![client_msg_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+            udb.conn
+                .execute(
+                    "DELETE FROM messages WHERE client_msg_id = ?1",
+                    params![client_msg_id],
+                )
+                .map_err(|e| e.to_string())?;
+
+            if let Some(cid) = conv_id {
+                let latest: Option<(String, String, i64)> = udb
+                    .conn
+                    .query_row(
+                        "SELECT msg_type, content, created_at
+                         FROM messages
+                         WHERE conv_id = ?1
+                         ORDER BY created_at DESC, local_id DESC
+                         LIMIT 1",
+                        params![&cid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+
+                let (preview, ts) = match latest {
+                    Some((mt, content, t)) => (format_db_preview(&mt, &content), t),
+                    None => (String::new(), 0),
+                };
+
+                udb.conn
+                    .execute(
+                        "UPDATE conversations
+                         SET last_msg_preview = ?2, last_msg_time = ?3
+                         WHERE conv_id = ?1",
+                        params![cid, preview, ts],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
             Ok(())
         })
     }
