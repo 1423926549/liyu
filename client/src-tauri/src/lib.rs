@@ -70,7 +70,13 @@ fn clone_owned_image(src: &Image<'_>) -> Image<'static> {
 }
 
 fn make_blank_icon(w: u32, h: u32) -> Image<'static> {
-    Image::new_owned(vec![0u8; (w * h * 4) as usize], w, h)
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    // Keep one corner pixel at alpha=1 (0.39% opacity, invisible) so Windows CreateIcon
+    // uses the 32-bit ARGB bitmap instead of falling back to tray-icon's 1-bit and_mask.
+    if rgba.len() >= 4 {
+        rgba[3] = 1;
+    }
+    Image::new_owned(rgba, w, h)
 }
 
 fn make_badge_icon(base: &Image<'_>) -> Image<'static> {
@@ -196,12 +202,12 @@ fn compute_call_popup_geometry(app: &AppHandle) -> (i32, i32, f64) {
 }
 
 #[tauri::command]
-fn show_incoming_call_popup(
+async fn show_incoming_call_popup(
     app: AppHandle,
-    state: State<'_, IncomingCallPopupState>,
     payload: IncomingCallPopupData,
 ) -> Result<(), String> {
     {
+        let state = app.state::<IncomingCallPopupState>();
         let mut guard = state.current.lock().map_err(|e| e.to_string())?;
         *guard = Some(payload.clone());
     }
@@ -237,8 +243,8 @@ fn show_incoming_call_popup(
 }
 
 #[tauri::command]
-fn hide_incoming_call_popup(app: AppHandle, state: State<'_, IncomingCallPopupState>) {
-    if let Ok(mut guard) = state.current.lock() {
+async fn hide_incoming_call_popup(app: AppHandle) {
+    if let Ok(mut guard) = app.state::<IncomingCallPopupState>().current.lock() {
         *guard = None;
     }
     if let Some(win) = app.get_webview_window("call-popup") {
@@ -254,21 +260,15 @@ fn get_incoming_call_popup_data(
 }
 
 #[tauri::command]
-fn respond_incoming_call_popup(
-    app: AppHandle,
-    state: State<'_, IncomingCallPopupState>,
-    alert: State<'_, TrayAlertState>,
-    call_id: String,
-    action: String,
-) {
-    if let Ok(mut guard) = state.current.lock() {
+async fn respond_incoming_call_popup(app: AppHandle, call_id: String, action: String) {
+    if let Ok(mut guard) = app.state::<IncomingCallPopupState>().current.lock() {
         *guard = None;
     }
     if let Some(win) = app.get_webview_window("call-popup") {
         let _ = win.hide();
     }
     if action == "accept" {
-        alert.stop_flashing();
+        app.state::<TrayAlertState>().stop_flashing();
         show_main_window(&app);
     }
     let _ = app.emit_to(
@@ -426,6 +426,107 @@ fn save_file_to_storage(
     let (_, _, settings) = resolve_settings(&app)?;
     let bytes = decode_base64(&data_base64)?;
     save_bytes_to_dir(&PathBuf::from(settings.file_storage_dir), &file_name, &bytes)
+}
+
+#[tauri::command]
+fn check_file_exists(file_path: String) -> bool {
+    let trimmed = file_path.trim();
+    !trimmed.is_empty() && PathBuf::from(trimmed).is_file()
+}
+
+#[tauri::command]
+fn open_file(file_path: String) -> Result<(), String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径为空".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        return Err("文件不存在或已被移动".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("无法打开文件: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("无法打开文件: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("无法打开文件: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_file_in_folder(file_path: String) -> Result<(), String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径为空".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_file() {
+            use std::os::windows::process::CommandExt;
+            Command::new("explorer")
+                .raw_arg(format!("/select,\"{}\"", trimmed.replace('"', "")))
+                .spawn()
+                .map_err(|e| format!("无法打开所在文件夹: {e}"))?;
+        } else if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("无法打开文件夹: {e}"))?;
+            Command::new("explorer")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("无法打开所在文件夹: {e}"))?;
+        } else {
+            return Err("无法定位所在文件夹".to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if path.is_file() {
+            Command::new("open")
+                .args(["-R", trimmed])
+                .spawn()
+                .map_err(|e| format!("无法打开所在文件夹: {e}"))?;
+        } else if let Some(parent) = path.parent() {
+            Command::new("open")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("无法打开所在文件夹: {e}"))?;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent()
+                .map(|p| p.to_path_buf())
+                .ok_or_else(|| "无法定位所在文件夹".to_string())?
+        };
+        Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("无法打开所在文件夹: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -687,6 +788,9 @@ pub fn run() {
             reset_app_settings,
             open_directory,
             save_file_to_storage,
+            check_file_exists,
+            open_file,
+            reveal_file_in_folder,
             get_sync_key,
             set_sync_key,
             upsert_conversation,

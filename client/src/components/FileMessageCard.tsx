@@ -1,7 +1,35 @@
-import React, { useState } from 'react';
-import { Download, FileText } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Download, ExternalLink, FileText, FolderOpen } from 'lucide-react';
 import { getMediaDownloadUrl } from '../services/api.ts';
 import { isTauriRuntime, localDb } from '../services/localDb.ts';
+
+const DOWNLOADED_FILES_KEY = 'liyu_downloaded_files';
+
+function readDownloadedFilePath(mediaId: string): string | null {
+  try {
+    const raw = localStorage.getItem(DOWNLOADED_FILES_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, string>;
+    return map[mediaId] || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveDownloadedFilePath(mediaId: string, filePath: string | null): void {
+  try {
+    const raw = localStorage.getItem(DOWNLOADED_FILES_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    if (filePath) {
+      map[mediaId] = filePath;
+    } else {
+      delete map[mediaId];
+    }
+    localStorage.setItem(DOWNLOADED_FILES_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
 
 interface FileMessageCardProps {
   mediaId: string;
@@ -41,8 +69,34 @@ export const FileMessageCard: React.FC<FileMessageCardProps> = ({
   onNotify,
   onError,
 }) => {
+  const isDesktop = isTauriRuntime();
   const [downloading, setDownloading] = useState(false);
+  const [savedPath, setSavedPath] = useState<string | null>(() =>
+    isDesktop ? readDownloadedFilePath(mediaId) : null,
+  );
   const badge = getExtBadge(fileName);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    const cached = readDownloadedFilePath(mediaId);
+    if (!cached) {
+      setSavedPath(null);
+      return;
+    }
+    let cancelled = false;
+    void localDb.checkFileExists(cached).then((exists) => {
+      if (cancelled) return;
+      if (exists) {
+        setSavedPath(cached);
+      } else {
+        saveDownloadedFilePath(mediaId, null);
+        setSavedPath(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDesktop, mediaId]);
 
   const handleDownload = async () => {
     if (downloading) return;
@@ -53,15 +107,17 @@ export const FileMessageCard: React.FC<FileMessageCardProps> = ({
       if (!res.ok) throw new Error('下载文件失败');
       const blob = await res.blob();
 
-      if (isTauriRuntime()) {
+      if (isDesktop) {
         const dataBase64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result || ''));
           reader.onerror = () => reject(new Error('读取文件失败'));
           reader.readAsDataURL(blob);
         });
-        const savedPath = await localDb.saveFileToStorage(fileName, dataBase64);
-        onNotify?.(`文件已保存至 ${savedPath}`);
+        const nextPath = await localDb.saveFileToStorage(fileName, dataBase64);
+        saveDownloadedFilePath(mediaId, nextPath);
+        setSavedPath(nextPath);
+        onNotify?.('文件已下载完成，可直接打开或查看所在文件夹');
       } else {
         const objUrl = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -79,41 +135,98 @@ export const FileMessageCard: React.FC<FileMessageCardProps> = ({
     }
   };
 
+  const handleOpenFile = async () => {
+    if (!savedPath) return;
+    try {
+      await localDb.openFile(savedPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '打开文件失败';
+      if (msg.includes('不存在') || msg.includes('移动')) {
+        saveDownloadedFilePath(mediaId, null);
+        setSavedPath(null);
+      }
+      onError?.(msg);
+    }
+  };
+
+  const handleRevealFolder = async () => {
+    if (!savedPath) return;
+    try {
+      await localDb.revealFileInFolder(savedPath);
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : '打开所在文件夹失败');
+    }
+  };
+
   return (
     <div
-      className={`w-[252px] rounded-2xl border border-[var(--wf-border)] p-3 flex items-center gap-3 ${
+      className={`w-[258px] rounded-2xl border border-[var(--wf-border)] overflow-hidden ${
         isMine ? 'bg-[#F3F8FF]' : 'bg-white'
       }`}
     >
       <div
-        className="w-10 h-10 rounded-xl flex flex-col items-center justify-center shrink-0 font-bold text-[10px]"
-        style={{ backgroundColor: badge.bg, color: badge.fg }}
+        onClick={savedPath ? () => void handleOpenFile() : undefined}
+        className={`p-3 flex items-center gap-3 ${
+          savedPath ? 'cursor-pointer hover:bg-black/[0.02] transition-colors' : ''
+        }`}
       >
-        <FileText className="w-3.5 h-3.5 mb-0.5" />
-        <span>{badge.label}</span>
-      </div>
-
-      <div className="min-w-0 flex-1">
         <div
-          className="text-xs font-semibold text-[var(--wf-text)] truncate"
-          title={fileName}
+          className="w-10 h-10 rounded-xl flex flex-col items-center justify-center shrink-0 font-bold text-[10px]"
+          style={{ backgroundColor: badge.bg, color: badge.fg }}
         >
-          {fileName}
+          <FileText className="w-3.5 h-3.5 mb-0.5" />
+          <span>{badge.label}</span>
         </div>
-        <div className="text-[11px] text-[var(--wf-text-muted)] mt-0.5">
-          {formatFileSize(size)}
+
+        <div className="min-w-0 flex-1">
+          <div
+            className="text-xs font-semibold text-[var(--wf-text)] truncate"
+            title={fileName}
+          >
+            {fileName}
+          </div>
+          <div className="text-[11px] text-[var(--wf-text-muted)] mt-0.5 flex items-center gap-1.5">
+            <span>{formatFileSize(size)}</span>
+            {savedPath && (
+              <span className="text-[10px] font-medium text-[#15803D]">· 已下载</span>
+            )}
+          </div>
         </div>
+
+        {!savedPath && (
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={() => void handleDownload()}
+            title="下载文件"
+            className="w-8 h-8 rounded-xl bg-white hover:bg-[var(--wf-sidebar)] border border-[var(--wf-border)] text-[var(--wf-text-muted)] hover:text-[var(--wf-accent)] flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-50"
+          >
+            <Download className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
-      <button
-        type="button"
-        disabled={downloading}
-        onClick={() => void handleDownload()}
-        title="下载文件"
-        className="w-8 h-8 rounded-xl bg-white hover:bg-[var(--wf-sidebar)] border border-[var(--wf-border)] text-[var(--wf-text-muted)] hover:text-[var(--wf-accent)] flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-50"
-      >
-        <Download className="w-4 h-4" />
-      </button>
+      {savedPath && isDesktop && (
+        <div className="px-3 py-2 border-t border-[var(--wf-border)] bg-white/70 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => void handleOpenFile()}
+            className="flex-1 py-1 rounded-lg hover:bg-[var(--wf-sidebar)] text-[11px] font-medium text-[var(--wf-accent)] inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+          >
+            <ExternalLink className="w-3 h-3" />
+            打开文件
+          </button>
+          <span className="w-px h-3.5 bg-[var(--wf-border)]" />
+          <button
+            type="button"
+            onClick={() => void handleRevealFolder()}
+            className="flex-1 py-1 rounded-lg hover:bg-[var(--wf-sidebar)] text-[11px] font-medium text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+          >
+            <FolderOpen className="w-3 h-3" />
+            打开文件夹
+          </button>
+        </div>
+      )}
     </div>
   );
 };

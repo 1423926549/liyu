@@ -27,7 +27,6 @@ export const EmojiPicker: React.FC<EmojiPickerProps> = ({
 }) => {
   const { token, showToast } = useApp();
   const [tab, setTab] = useState<'emoji' | 'sticker'>('emoji');
-  const [categoryId, setCategoryId] = useState<string>(EMOJI_CATEGORIES[0].id);
   const [customStickers, setCustomStickers] = useState<CustomSticker[]>(() =>
     loadCustomStickers(),
   );
@@ -45,8 +44,7 @@ export const EmojiPicker: React.FC<EmojiPickerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const activeCategory =
-    EMOJI_CATEGORIES.find((c) => c.id === categoryId) ?? EMOJI_CATEGORIES[0];
+  const allEmojis = EMOJI_CATEGORIES.flatMap((c) => c.emojis);
 
   const handleUploadSticker = async (file: File) => {
     if (!token) return;
@@ -106,42 +104,21 @@ export const EmojiPicker: React.FC<EmojiPickerProps> = ({
       >
         {/* Top panel body */}
         {tab === 'emoji' ? (
-          <div className="flex flex-col">
-            <div className="px-3 pt-2.5 pb-1.5 flex items-center gap-1 border-b border-[var(--wf-border)] bg-[#FAFBFD]">
-              {EMOJI_CATEGORIES.map((cat) => (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setCategoryId(cat.id)}
-                  className={`px-2 py-1 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                    categoryId === cat.id
-                      ? 'bg-white text-[var(--wf-text)] shadow-2xs border border-[var(--wf-border)]'
-                      : 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)]'
-                  }`}
-                >
-                  <span>{cat.icon}</span>
-                  <span>{cat.label}</span>
-                </button>
-              ))}
-            </div>
-
-            <div className="h-[224px] overflow-y-auto p-2.5 grid grid-cols-8 gap-1 content-start">
-              {activeCategory.emojis.map((emoji) => (
-                <button
-                  key={emoji}
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    onSelectEmoji(emoji);
-                    onClose();
-                  }}
-                  className="w-9 h-9 flex items-center justify-center rounded-lg hover:bg-[var(--wf-sidebar)] text-[19px] cursor-pointer transition-transform active:scale-90"
-                >
-                  {emoji}
-                </button>
-              ))}
-            </div>
+          <div className="h-[260px] overflow-y-auto p-2.5 grid grid-cols-8 gap-1 content-start">
+            {allEmojis.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  onSelectEmoji(emoji);
+                  onClose();
+                }}
+                className="w-9 h-9 flex items-center justify-center rounded-lg hover:bg-[var(--wf-sidebar)] text-[19px] cursor-pointer transition-transform active:scale-90"
+              >
+                {emoji}
+              </button>
+            ))}
           </div>
         ) : (
           <div className="h-[260px] overflow-y-auto p-3 space-y-3">

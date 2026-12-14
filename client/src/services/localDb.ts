@@ -430,4 +430,25 @@ export const localDb = {
     }
     throw new Error('Not in Tauri runtime');
   },
+
+  async checkFileExists(filePath: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('check_file_exists', { filePath });
+    }
+    return false;
+  },
+
+  async openFile(filePath: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke('open_file', { filePath });
+    }
+    throw new Error('仅桌面客户端支持直接打开本地文件');
+  },
+
+  async revealFileInFolder(filePath: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke('reveal_file_in_folder', { filePath });
+    }
+    throw new Error('仅桌面客户端支持打开所在文件夹');
+  },
 };

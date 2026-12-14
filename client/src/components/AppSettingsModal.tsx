@@ -53,7 +53,7 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
   const [fileStorageDir, setFileStorageDir] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [appVersion, setAppVersion] = useState('0.1.2');
+  const [appVersion, setAppVersion] = useState('0.1.3');
   const [updateState, setUpdateState] = useState<UpdateUiState>({ status: 'idle' });
   const [notifyPrefs, setNotifyPrefs] = useState<NotificationPrefs>(() => getNotificationPrefs());
 
