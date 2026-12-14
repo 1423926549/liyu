@@ -1,8 +1,17 @@
-import React, { useMemo } from 'react';
-import { Check, MessageSquare, UserCheck, UserPlus, Users, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Edit3,
+  MessageSquare,
+  Trash2,
+  UserCheck,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import type { GroupInfo, UserProfile } from '../../../shared/protocol.ts';
-import { useApp } from '../stores/AppContext.tsx';
-import { Avatar, GroupAvatar } from './Avatar.tsx';
+import { getFriendDisplayName, useApp } from '../stores/AppContext.tsx';
+import { Avatar, FileHelperAvatar, GroupAvatar } from './Avatar.tsx';
 
 export type SelectedContactTarget =
   | { kind: 'requests' }
@@ -22,7 +31,7 @@ export const ContactsListPane: React.FC<ContactsListPaneProps> = ({
   onOpenAddFriend,
   onOpenCreateGroup,
 }) => {
-  const { friends, groups, pendingRequestCount } = useApp();
+  const { friends, groups, pendingRequestCount, onlineUserIds, openFileHelper } = useApp();
 
   return (
     <div className="w-[276px] h-full bg-[var(--wf-sidebar)] border-r border-[var(--wf-border)] flex flex-col shrink-0 overflow-hidden">
@@ -74,6 +83,25 @@ export const ContactsListPane: React.FC<ContactsListPaneProps> = ({
         </button>
 
         <div className="px-2 pt-2 pb-1 text-[11px] font-medium text-[var(--wf-text-muted)]">
+          工具与助手
+        </div>
+        <button
+          type="button"
+          onClick={() => void openFileHelper()}
+          className="w-full px-3 py-2 rounded-2xl flex items-center gap-2.5 text-left cursor-pointer hover:bg-white/60 transition-all"
+        >
+          <FileHelperAvatar size="sm" />
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] font-semibold text-[var(--wf-text)] truncate">
+              文件传输助手
+            </div>
+            <div className="text-[11px] text-[var(--wf-text-muted)] truncate">
+              多端互传文件与笔记
+            </div>
+          </div>
+        </button>
+
+        <div className="px-2 pt-2 pb-1 text-[11px] font-medium text-[var(--wf-text-muted)]">
           群聊 ({groups.length})
         </div>
         {groups.map((grp) => (
@@ -102,33 +130,42 @@ export const ContactsListPane: React.FC<ContactsListPaneProps> = ({
         <div className="px-2 pt-2 pb-1 text-[11px] font-medium text-[var(--wf-text-muted)]">
           联系人 ({friends.length})
         </div>
-        {friends.map((friend) => (
-          <button
-            key={friend.id}
-            type="button"
-            onClick={() => onSelect({ kind: 'friend', friend })}
-            className={`w-full px-3 py-2 rounded-2xl flex items-center gap-2.5 text-left cursor-pointer transition-all ${
-              selected.kind === 'friend' && selected.friend.id === friend.id
-                ? 'bg-[var(--wf-card-active)] shadow-[0_2px_10px_rgba(15,23,42,0.04)]'
-                : 'hover:bg-white/60'
-            }`}
-          >
-            <Avatar
-              name={friend.nickname}
-              color={friend.avatarColor}
-              avatarMediaId={friend.avatarMediaId}
-              size="sm"
-            />
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-semibold text-[var(--wf-text)] truncate">
-                {friend.nickname}
+        {friends.map((friend) => {
+          const displayName = getFriendDisplayName(friend);
+          const isOnline = onlineUserIds.has(friend.id);
+          return (
+            <button
+              key={friend.id}
+              type="button"
+              onClick={() => onSelect({ kind: 'friend', friend })}
+              className={`w-full px-3 py-2 rounded-2xl flex items-center gap-2.5 text-left cursor-pointer transition-all ${
+                selected.kind === 'friend' && selected.friend.id === friend.id
+                  ? 'bg-[var(--wf-card-active)] shadow-[0_2px_10px_rgba(15,23,42,0.04)]'
+                  : 'hover:bg-white/60'
+              }`}
+            >
+              <div className="relative shrink-0">
+                <Avatar
+                  name={displayName}
+                  color={friend.avatarColor}
+                  avatarMediaId={friend.avatarMediaId}
+                  size="sm"
+                />
+                {isOnline && (
+                  <span className="absolute -right-0.5 -bottom-0.5 w-2.5 h-2.5 rounded-full bg-[#22C55E] ring-2 ring-white" />
+                )}
               </div>
-              <div className="text-[11px] text-[var(--wf-text-muted)] truncate">
-                {friend.wechatId}
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-semibold text-[var(--wf-text)] truncate">
+                  {displayName}
+                </div>
+                <div className="text-[11px] text-[var(--wf-text-muted)] truncate">
+                  {friend.remark?.trim() ? `昵称：${friend.nickname}` : friend.wechatId}
+                </div>
               </div>
-            </div>
-          </button>
-        ))}
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -145,11 +182,34 @@ export const ContactsDetailPane: React.FC<ContactsDetailPaneProps> = ({
 }) => {
   const {
     currentUser,
+    friends,
     friendRequests,
+    onlineUserIds,
     openDirectChat,
     openGroupChat,
     respondFriendRequest,
+    updateFriendRemark,
+    deleteFriend,
+    showToast,
   } = useApp();
+
+  const [editingRemark, setEditingRemark] = useState(false);
+  const [remarkInput, setRemarkInput] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const selectedFriendId = selected.kind === 'friend' ? selected.friend.id : null;
+  const liveFriend = useMemo(() => {
+    if (selected.kind !== 'friend') return null;
+    return friends.find((f) => f.id === selected.friend.id) ?? selected.friend;
+  }, [selected, friends]);
+
+  useEffect(() => {
+    setEditingRemark(false);
+    setConfirmDelete(false);
+    if (liveFriend) {
+      setRemarkInput(liveFriend.remark || '');
+    }
+  }, [selectedFriendId, liveFriend?.remark]);
 
   const incomingRequests = useMemo(
     () => friendRequests.filter((r) => r.toUserId === currentUser?.id),
@@ -229,50 +289,158 @@ export const ContactsDetailPane: React.FC<ContactsDetailPaneProps> = ({
         </div>
       )}
 
-      {selected.kind === 'friend' && (
+      {selected.kind === 'friend' && liveFriend && (
         <div className="max-w-[420px] mx-auto pt-16 px-6">
           <div className="bg-white rounded-2xl border border-[var(--wf-border)] p-7 shadow-[0_6px_24px_rgba(15,23,42,0.04)]">
             <div className="flex items-center gap-4 pb-5 border-b border-[var(--wf-border)]">
-              <Avatar
-                name={selected.friend.nickname}
-                color={selected.friend.avatarColor}
-                avatarMediaId={selected.friend.avatarMediaId}
-                size="lg"
-              />
-              <div>
-                <h3 className="text-lg font-bold text-[var(--wf-text)]">
-                  {selected.friend.nickname}
+              <div className="relative shrink-0">
+                <Avatar
+                  name={getFriendDisplayName(liveFriend)}
+                  color={liveFriend.avatarColor}
+                  avatarMediaId={liveFriend.avatarMediaId}
+                  size="lg"
+                />
+                {onlineUserIds.has(liveFriend.id) && (
+                  <span className="absolute -right-0.5 -bottom-0.5 w-3 h-3 rounded-full bg-[#22C55E] ring-2 ring-white" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-lg font-bold text-[var(--wf-text)] truncate">
+                  {getFriendDisplayName(liveFriend)}
                 </h3>
-                <div className="text-xs text-[var(--wf-text-muted)] mt-1">
-                  梨语号：{selected.friend.wechatId}
+                {liveFriend.remark?.trim() && (
+                  <div className="text-xs text-[var(--wf-text-muted)] mt-0.5">
+                    昵称：{liveFriend.nickname}
+                  </div>
+                )}
+                <div className="text-xs text-[var(--wf-text-muted)] mt-0.5 flex items-center gap-2">
+                  <span>梨语号：{liveFriend.wechatId}</span>
+                  <span
+                    className={`inline-flex items-center gap-1 ${
+                      onlineUserIds.has(liveFriend.id)
+                        ? 'text-[#16A34A]'
+                        : 'text-[var(--wf-text-faint)]'
+                    }`}
+                  >
+                    · {onlineUserIds.has(liveFriend.id) ? '在线' : '离线'}
+                  </span>
                 </div>
               </div>
             </div>
 
             <div className="py-4 text-xs text-[var(--wf-text-muted)] space-y-2.5 border-b border-[var(--wf-border)]">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[var(--wf-text-faint)] mr-3">备注名</span>
+                  {!editingRemark && (
+                    <span className="text-[var(--wf-text)] font-medium">
+                      {liveFriend.remark?.trim() || '未设置'}
+                    </span>
+                  )}
+                </div>
+                {!editingRemark && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRemarkInput(liveFriend.remark || '');
+                      setEditingRemark(true);
+                    }}
+                    className="text-[var(--wf-accent)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Edit3 className="w-3 h-3" />
+                    设置备注
+                  </button>
+                )}
+              </div>
+              {editingRemark && (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={remarkInput}
+                    onChange={(e) => setRemarkInput(e.target.value)}
+                    placeholder="输入好友备注名（留空清除）"
+                    maxLength={32}
+                    autoFocus
+                    className="flex-1 px-2.5 py-1.5 text-xs bg-[var(--wf-input-bg)] border border-[var(--wf-accent)] rounded-lg focus:outline-none text-[var(--wf-text)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void updateFriendRemark(liveFriend.id, remarkInput)
+                        .then(() => setEditingRemark(false))
+                        .catch((err) =>
+                          showToast(err instanceof Error ? err.message : '保存备注失败'),
+                        );
+                    }}
+                    className="px-2.5 py-1.5 text-xs bg-[var(--wf-accent)] text-[var(--wf-accent-text)] rounded-lg cursor-pointer"
+                  >
+                    保存
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingRemark(false)}
+                    className="px-2 py-1.5 text-xs text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
               <div>
                 <span className="text-[var(--wf-text-faint)] mr-3">用户名</span>
                 <span className="text-[var(--wf-text)] font-medium">
-                  {selected.friend.username}
+                  {liveFriend.username}
                 </span>
               </div>
               <div>
                 <span className="text-[var(--wf-text-faint)] mr-3">个性签名</span>
                 <span className="text-[var(--wf-text)]">
-                  {selected.friend.signature || '暂无签名'}
+                  {liveFriend.signature || '暂无签名'}
                 </span>
               </div>
             </div>
 
-            <div className="pt-5 flex justify-center">
+            <div className="pt-5 flex items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={() => void openDirectChat(selected.friend)}
+                onClick={() => void openDirectChat(liveFriend)}
                 className="px-8 py-2 bg-[var(--wf-accent)] hover:bg-[var(--wf-accent-hover)] text-[var(--wf-accent-text)] text-sm font-semibold rounded-full inline-flex items-center gap-2 cursor-pointer"
               >
                 <MessageSquare className="w-4 h-4" />
                 发消息
               </button>
+
+              {confirmDelete ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void deleteFriend(liveFriend.id).catch((err) =>
+                        showToast(err instanceof Error ? err.message : '删除失败'),
+                      );
+                    }}
+                    className="px-3 py-2 bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-semibold rounded-full cursor-pointer"
+                  >
+                    确认删除
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="px-2.5 py-2 bg-[var(--wf-sidebar)] text-[var(--wf-text-muted)] text-xs rounded-full cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  title="删除好友"
+                  className="px-3.5 py-2 bg-[var(--wf-sidebar)] hover:bg-[#FEF2F2] text-[var(--wf-text-muted)] hover:text-[#DC2626] text-xs font-medium rounded-full inline-flex items-center gap-1 cursor-pointer transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  删除
+                </button>
+              )}
             </div>
           </div>
         </div>

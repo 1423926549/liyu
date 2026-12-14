@@ -2,11 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCheck,
+  CheckSquare,
   Copy,
   CornerUpLeft,
   Download,
   FolderOpen,
+  Forward,
   Image as ImageIcon,
+  Layers,
+  ListChecks,
   MessageCircle,
   Mic,
   MoreHorizontal,
@@ -16,29 +20,35 @@ import {
   Square,
   Sticker,
   Trash2,
+  Undo2,
   UploadCloud,
   Video,
   X,
 } from 'lucide-react';
+import { MESSAGE_RECALL_WINDOW_MS, isFileHelperConv } from '../../../shared/protocol.ts';
 import {
   encodeQuotedMessage,
   encodeStickerMessage,
   formatMessagePreview,
   loadCustomStickers,
+  parseForwardedBundle,
   parseQuotedMessage,
   parseStickerMessage,
   saveCustomStickers,
   type BuiltinSticker,
   type CustomSticker,
+  type ForwardedBundle,
   type QuotedMessageRef,
 } from '../data/stickers.ts';
 import { getMediaUrl } from '../services/api.ts';
 import { isTauriRuntime, localDb, type LocalMessage } from '../services/localDb.ts';
-import { useApp } from '../stores/AppContext.tsx';
+import { getFriendDisplayName, useApp } from '../stores/AppContext.tsx';
 import { useCall } from '../stores/CallContext.tsx';
-import { Avatar, GroupAvatar } from './Avatar.tsx';
+import { Avatar, FileHelperAvatar, GroupAvatar } from './Avatar.tsx';
 import { EmojiPicker } from './EmojiPicker.tsx';
 import { FileMessageCard } from './FileMessageCard.tsx';
+import { ForwardDetailModal } from './ForwardDetailModal.tsx';
+import { ForwardModal } from './ForwardModal.tsx';
 import { GroupInfoDrawer } from './GroupInfoDrawer.tsx';
 import { ImageLightbox } from './ImageLightbox.tsx';
 import { StickerArt } from './StickerArt.tsx';
@@ -60,6 +70,25 @@ function formatDayDivider(ts: number): string {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${formatMsgTime(ts)}`;
 }
 
+function renderTextWithMentions(text: string, highlightMentions: boolean, isMine: boolean) {
+  if (!highlightMentions || !text.includes('@')) return text;
+  const parts = text.split(/(@(?:所有人|[^\s@]{1,24}))/g);
+  return parts.map((part, idx) =>
+    part.startsWith('@') && part.length > 1 ? (
+      <span
+        key={idx}
+        className={`font-semibold ${
+          isMine ? 'text-[var(--wf-accent)]' : 'text-[var(--wf-accent)]'
+        }`}
+      >
+        {part}
+      </span>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    ),
+  );
+}
+
 export const ChatWindow: React.FC = () => {
   const {
     token,
@@ -74,7 +103,15 @@ export const ChatWindow: React.FC = () => {
     sendVoiceMessage,
     sendFileMessage,
     retryFailedMessage,
+    recallMessage,
+    recalledDrafts,
+    clearRecalledDraft,
     deleteLocalMessage,
+    deleteLocalMessages,
+    forwardMessages,
+    onlineUserIds,
+    typingConvIds,
+    sendTypingStatus,
     showToast,
   } = useApp();
   const { startCall } = useCall();
@@ -98,6 +135,20 @@ export const ChatWindow: React.FC = () => {
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [uploadingHint, setUploadingHint] = useState<string | null>(null);
   const [draggingOver, setDraggingOver] = useState(false);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(new Set());
+  const [forwardDialog, setForwardDialog] = useState<{
+    mode: 'single' | 'merged';
+    msgs: LocalMessage[];
+    summary: string;
+  } | null>(null);
+  const [forwardDetailBundle, setForwardDetailBundle] = useState<ForwardedBundle | null>(null);
+  const [mentionState, setMentionState] = useState<{
+    query: string;
+    startIdx: number;
+    endIdx: number;
+  } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
 
   // Voice recording state
   const [recording, setRecording] = useState(false);
@@ -116,6 +167,9 @@ export const ChatWindow: React.FC = () => {
   const discardRecordingRef = useRef<boolean>(false);
   const pendingImagesRef = useRef(pendingImages);
   pendingImagesRef.current = pendingImages;
+  const lastTypingSentTsRef = useRef<number>(0);
+  const typingIdleTimerRef = useRef<number | null>(null);
+  const activeTypingTargetRef = useRef<{ convId: string; targetId: string } | null>(null);
 
   const focusTextarea = (caretPos?: number) => {
     window.requestAnimationFrame(() => {
@@ -144,10 +198,29 @@ export const ChatWindow: React.FC = () => {
     setRecordSeconds(0);
   };
 
+  const emitTypingStop = () => {
+    if (typingIdleTimerRef.current !== null) {
+      window.clearTimeout(typingIdleTimerRef.current);
+      typingIdleTimerRef.current = null;
+    }
+    if (activeTypingTargetRef.current) {
+      const { convId, targetId } = activeTypingTargetRef.current;
+      activeTypingTargetRef.current = null;
+      lastTypingSentTsRef.current = 0;
+      sendTypingStatus(convId, targetId, false);
+    }
+  };
+
   useEffect(() => {
+    emitTypingStop();
     setDrawerOpen(false);
     setQuotedMsg(null);
     setContextMenu(null);
+    setMultiSelectMode(false);
+    setSelectedMsgIds(new Set());
+    setForwardDialog(null);
+    setForwardDetailBundle(null);
+    setMentionState(null);
     setPendingImages((prev) => {
       for (const item of prev) URL.revokeObjectURL(item.previewUrl);
       return [];
@@ -157,7 +230,21 @@ export const ChatWindow: React.FC = () => {
       mediaRecorderRef.current.stop();
     }
     stopRecordingCleanup();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeConversation?.convId]);
+
+  useEffect(() => {
+    if (!multiSelectMode || forwardDialog || contextMenu || lightboxUrl) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMultiSelectMode(false);
+        setSelectedMsgIds(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [multiSelectMode, forwardDialog, contextMenu, lightboxUrl]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -173,6 +260,7 @@ export const ChatWindow: React.FC = () => {
 
   useEffect(() => {
     return () => {
+      emitTypingStop();
       for (const item of pendingImagesRef.current) {
         URL.revokeObjectURL(item.previewUrl);
       }
@@ -182,11 +270,20 @@ export const ChatWindow: React.FC = () => {
       }
       stopRecordingCleanup();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [messages.length, activeConversation?.convId]);
+
+  useEffect(() => {
+    if (!quotedMsg?.clientMsgId) return;
+    const refMsg = messages.find((m) => m.clientMsgId === quotedMsg.clientMsgId);
+    if (refMsg && refMsg.msgType === 'system') {
+      setQuotedMsg(null);
+    }
+  }, [messages, quotedMsg?.clientMsgId]);
 
   const friendAvatarMap = useMemo(() => {
     const map = new Map<string, string | null>();
@@ -210,7 +307,7 @@ export const ChatWindow: React.FC = () => {
     }
     for (const f of friends) {
       map.set(f.id, {
-        nickname: f.nickname,
+        nickname: getFriendDisplayName(f),
         avatarColor: f.avatarColor,
         avatarMediaId: f.avatarMediaId ?? null,
       });
@@ -233,6 +330,35 @@ export const ChatWindow: React.FC = () => {
     if (!activeConversation || activeConversation.convType !== 'group') return null;
     return groups.find((g) => g.id === activeConversation.targetId) ?? null;
   }, [activeConversation, groups]);
+
+  const mentionOptions = useMemo(() => {
+    if (!activeGroup || !mentionState || !currentUser) return [];
+    const q = mentionState.query.trim().toLowerCase();
+    const candidates: Array<{
+      id: string;
+      nickname: string;
+      avatarColor: string;
+      avatarMediaId?: string | null;
+      isAll?: boolean;
+    }> = [
+      {
+        id: '__all__',
+        nickname: '所有人',
+        avatarColor: '#EF4444',
+        isAll: true,
+      },
+      ...activeGroup.members
+        .filter((m) => m.userId !== currentUser.id)
+        .map((m) => ({
+          id: m.userId,
+          nickname: m.nickname,
+          avatarColor: m.avatarColor,
+          avatarMediaId: m.avatarMediaId,
+        })),
+    ];
+    if (!q) return candidates;
+    return candidates.filter((c) => c.nickname.toLowerCase().includes(q));
+  }, [activeGroup, mentionState, currentUser]);
 
   if (!activeConversation || !currentUser || !token) {
     return (
@@ -269,6 +395,8 @@ export const ChatWindow: React.FC = () => {
     setDraft('');
     setPendingImages([]);
     setQuotedMsg(null);
+    setMentionState(null);
+    emitTypingStop();
 
     if (text.trim()) {
       const payloadText = quoteToSend
@@ -303,7 +431,91 @@ export const ChatWindow: React.FC = () => {
     focusTextarea();
   };
 
+  const updateMentionFromCursor = (textVal: string, caretPos: number) => {
+    if (!activeGroup) {
+      if (mentionState) setMentionState(null);
+      return;
+    }
+    const before = textVal.slice(0, caretPos);
+    const match = /(^|\s)@([^\s@]{0,20})$/.exec(before);
+    if (match) {
+      const atIdx = before.length - match[2].length - 1;
+      setMentionState({
+        query: match[2],
+        startIdx: atIdx,
+        endIdx: caretPos,
+      });
+      setMentionIndex(0);
+    } else if (mentionState) {
+      setMentionState(null);
+    }
+  };
+
+  const insertMentionOption = (nickname: string) => {
+    if (!mentionState) return;
+    const inserted = `@${nickname} `;
+    const next = `${draft.slice(0, mentionState.startIdx)}${inserted}${draft.slice(mentionState.endIdx)}`;
+    const nextCaret = mentionState.startIdx + inserted.length;
+    setDraft(next);
+    setMentionState(null);
+    focusTextarea(nextCaret);
+  };
+
+  const handleDraftChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    setDraft(val);
+    updateMentionFromCursor(val, e.target.selectionStart ?? val.length);
+
+    if (
+      activeConversation.convType === 'direct' &&
+      !isFileHelperConv(activeConversation.convId, currentUser.id)
+    ) {
+      if (val.trim()) {
+        const now = Date.now();
+        if (now - lastTypingSentTsRef.current >= 2500) {
+          lastTypingSentTsRef.current = now;
+          activeTypingTargetRef.current = {
+            convId: activeConversation.convId,
+            targetId: activeConversation.targetId,
+          };
+          sendTypingStatus(activeConversation.convId, activeConversation.targetId, true);
+        }
+        if (typingIdleTimerRef.current !== null) {
+          window.clearTimeout(typingIdleTimerRef.current);
+        }
+        typingIdleTimerRef.current = window.setTimeout(() => {
+          emitTypingStop();
+        }, 3000);
+      } else {
+        emitTypingStop();
+      }
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionState && mentionOptions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionIndex((i) => (i + 1) % mentionOptions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionIndex((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const picked = mentionOptions[mentionIndex] ?? mentionOptions[0];
+        if (picked) insertMentionOption(picked.nickname);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMentionState(null);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
@@ -462,6 +674,81 @@ export const ChatWindow: React.FC = () => {
     setContextMenu(null);
     await deleteLocalMessage(targetId);
   };
+
+  const canRecallMessage = (msg: LocalMessage): boolean =>
+    msg.isMine &&
+    msg.msgType !== 'system' &&
+    msg.status !== 'failed' &&
+    msg.status !== 'sending' &&
+    Date.now() - msg.createdAt <= MESSAGE_RECALL_WINDOW_MS;
+
+  const handleRecallMenuAction = async () => {
+    if (!contextMenu) return;
+    const targetMsg = contextMenu.msg;
+    setContextMenu(null);
+    await recallMessage(targetMsg);
+  };
+
+  const handleReeditRecalled = (clientMsgId: string) => {
+    const entry = recalledDrafts[clientMsgId];
+    if (!entry) return;
+    setDraft(entry.text);
+    if (entry.quote) {
+      setQuotedMsg(entry.quote);
+    }
+    clearRecalledDraft(clientMsgId);
+    focusTextarea(entry.text.length);
+  };
+
+  const describeForwardSummary = (msgs: LocalMessage[], mode: 'single' | 'merged'): string => {
+    if (msgs.length === 1) {
+      const m = msgs[0];
+      if (m.msgType === 'image') return '[图片]';
+      if (m.msgType === 'voice') return '[语音]';
+      if (m.msgType === 'file') return `[文件] ${m.content}`;
+      const p = formatMessagePreview(m.content);
+      return p.length > 36 ? `${p.slice(0, 36)}...` : p;
+    }
+    return mode === 'merged'
+      ? `[合并转发] ${msgs.length} 条聊天记录`
+      : `[逐条转发] 共 ${msgs.length} 条消息`;
+  };
+
+  const handleForwardMenuAction = () => {
+    if (!contextMenu) return;
+    const targetMsg = contextMenu.msg;
+    setContextMenu(null);
+    setForwardDialog({
+      mode: 'single',
+      msgs: [targetMsg],
+      summary: describeForwardSummary([targetMsg], 'single'),
+    });
+  };
+
+  const handleEnterMultiSelectAction = () => {
+    if (!contextMenu) return;
+    const targetId = contextMenu.msg.clientMsgId;
+    setContextMenu(null);
+    setMultiSelectMode(true);
+    setSelectedMsgIds(new Set([targetId]));
+  };
+
+  const toggleSelectMessage = (clientMsgId: string) => {
+    setSelectedMsgIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(clientMsgId)) next.delete(clientMsgId);
+      else next.add(clientMsgId);
+      return next;
+    });
+  };
+
+  const selectedMessagesList = useMemo(
+    () =>
+      messages.filter(
+        (m) => m.msgType !== 'system' && selectedMsgIds.has(m.clientMsgId),
+      ),
+    [messages, selectedMsgIds],
+  );
 
   const handleUploadImage = async (file: File) => {
     setUploadingHint('正在发送图片...');
@@ -629,6 +916,7 @@ export const ChatWindow: React.FC = () => {
     const showTimeDivider = !prev || msg.createdAt - prev.createdAt > 5 * 60 * 1000;
 
     if (msg.msgType === 'system') {
+      const reeditEntry = recalledDrafts[msg.clientMsgId];
       return (
         <React.Fragment key={msg.clientMsgId}>
           {showTimeDivider && (
@@ -638,9 +926,23 @@ export const ChatWindow: React.FC = () => {
               </span>
             </div>
           )}
-          <div className="text-center my-2.5">
-            <span className="text-[11px] text-[var(--wf-text-muted)] bg-[var(--wf-sidebar)] px-3 py-1 rounded-full">
-              {msg.content}
+          <div
+            data-msg-id={msg.clientMsgId}
+            className={`text-center my-2.5 rounded-xl transition-colors ${
+              highlightedMsgId === msg.clientMsgId ? 'bg-[var(--wf-accent)]/10 py-1' : ''
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--wf-text-muted)] bg-[var(--wf-sidebar)] px-3 py-1 rounded-full">
+              <span>{msg.content}</span>
+              {reeditEntry && (
+                <button
+                  type="button"
+                  onClick={() => handleReeditRecalled(msg.clientMsgId)}
+                  className="text-[var(--wf-accent)] hover:underline font-medium cursor-pointer"
+                >
+                  重新编辑
+                </button>
+              )}
             </span>
           </div>
         </React.Fragment>
@@ -680,6 +982,8 @@ export const ChatWindow: React.FC = () => {
     const { quote: parsedQuote, body: textBody } =
       msg.msgType === 'text' ? parseQuotedMessage(msg.content) : { quote: null, body: msg.content };
 
+    const isSelected = multiSelectMode && selectedMsgIds.has(msg.clientMsgId);
+
     return (
       <React.Fragment key={msg.clientMsgId}>
         {showTimeDivider && (
@@ -692,124 +996,205 @@ export const ChatWindow: React.FC = () => {
 
         <div
           data-msg-id={msg.clientMsgId}
+          onClick={multiSelectMode ? () => toggleSelectMessage(msg.clientMsgId) : undefined}
           className={`flex items-start gap-2.5 my-3 rounded-2xl transition-colors ${
+            multiSelectMode ? 'cursor-pointer px-2 py-1 hover:bg-[var(--wf-sidebar)]/60' : ''
+          } ${isSelected ? 'bg-[var(--wf-mine-bg)]/45' : ''} ${
             highlightedMsgId === msg.clientMsgId ? 'bg-[var(--wf-accent)]/10 p-1 -m-1' : ''
-          } ${msg.isMine ? 'flex-row-reverse' : 'flex-row'}`}
+          }`}
         >
-          {!msg.isMine && (
-            <Avatar
-              name={senderInfo.nickname}
-              color={senderInfo.avatarColor}
-              avatarMediaId={senderInfo.avatarMediaId}
-              size="sm"
-            />
+          {multiSelectMode && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleSelectMessage(msg.clientMsgId);
+              }}
+              className={`mt-2 w-4.5 h-4.5 rounded-full border flex items-center justify-center shrink-0 cursor-pointer ${
+                isSelected
+                  ? 'bg-[var(--wf-accent)] border-[var(--wf-accent)] text-white'
+                  : 'border-[var(--wf-text-faint)] bg-white'
+              }`}
+            >
+              {isSelected && <CheckSquare className="w-3 h-3" />}
+            </button>
           )}
 
           <div
-            className={`max-w-[70%] flex flex-col ${
-              msg.isMine ? 'items-end' : 'items-start'
+            className={`flex-1 flex items-start gap-2.5 min-w-0 ${
+              msg.isMine ? 'flex-row-reverse' : 'flex-row'
             }`}
           >
-            {activeConversation.convType === 'group' && !msg.isMine && (
-              <span className="text-[11px] text-[var(--wf-text-muted)] mb-1 px-0.5">
-                {senderInfo.nickname}
-              </span>
+            {!msg.isMine && (
+              <Avatar
+                name={senderInfo.nickname}
+                color={senderInfo.avatarColor}
+                avatarMediaId={senderInfo.avatarMediaId}
+                size="sm"
+              />
             )}
 
-            <div className={`flex items-end gap-2 ${msg.isMine ? 'flex-row-reverse' : ''}`}>
-              <div onContextMenu={openMsgContextMenu}>
-                {msg.msgType === 'image' && imgUrl ? (
-                  <div
-                    onClick={() => setLightboxUrl(imgUrl)}
-                    className="rounded-2xl overflow-hidden border border-[var(--wf-border)] cursor-zoom-in"
-                  >
-                    <img
-                      src={imgUrl}
-                      alt="图片消息"
-                      className="max-w-[240px] max-h-[240px] object-cover block"
+            <div
+              className={`max-w-[70%] flex flex-col ${
+                msg.isMine ? 'items-end' : 'items-start'
+              }`}
+            >
+              {activeConversation.convType === 'group' && !msg.isMine && (
+                <span className="text-[11px] text-[var(--wf-text-muted)] mb-1 px-0.5">
+                  {senderInfo.nickname}
+                </span>
+              )}
+
+              <div className={`flex items-end gap-2 ${msg.isMine ? 'flex-row-reverse' : ''}`}>
+                <div
+                  onContextMenu={multiSelectMode ? undefined : openMsgContextMenu}
+                  className={multiSelectMode ? 'pointer-events-none' : undefined}
+                >
+                  {msg.msgType === 'image' && imgUrl ? (
+                    <div
+                      onClick={() => setLightboxUrl(imgUrl)}
+                      className="rounded-2xl overflow-hidden border border-[var(--wf-border)] cursor-zoom-in"
+                    >
+                      <img
+                        src={imgUrl}
+                        alt="图片消息"
+                        className="max-w-[240px] max-h-[240px] object-cover block"
+                      />
+                    </div>
+                  ) : msg.msgType === 'voice' && msg.mediaId ? (
+                    <VoiceMessageBubble
+                      mediaId={msg.mediaId}
+                      token={token}
+                      durationSec={mediaMeta.durationSec}
+                      isMine={msg.isMine}
                     />
-                  </div>
-                ) : msg.msgType === 'voice' && msg.mediaId ? (
-                  <VoiceMessageBubble
-                    mediaId={msg.mediaId}
-                    token={token}
-                    durationSec={mediaMeta.durationSec}
-                    isMine={msg.isMine}
-                  />
-                ) : msg.msgType === 'file' && msg.mediaId ? (
-                  <FileMessageCard
-                    mediaId={msg.mediaId}
-                    token={token}
-                    fileName={mediaMeta.fileName || msg.content || '未命名文件'}
-                    size={mediaMeta.size}
-                    isMine={msg.isMine}
-                    onNotify={showToast}
-                    onError={showToast}
-                  />
-                ) : (() => {
-                    const sticker = parseStickerMessage(textBody);
-                    if (sticker) {
-                      return <StickerArt sticker={sticker} size="lg" />;
-                    }
-                    return (
-                      <div
-                        className={`px-3.5 py-2.5 rounded-[18px] text-[13.5px] leading-[1.55] whitespace-pre-wrap break-words select-text ${
-                          msg.isMine
-                            ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)]'
-                            : 'bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]'
-                        }`}
-                      >
-                        {textBody}
-                      </div>
-                    );
-                  })()}
-              </div>
-
-              {/* Subtle timestamp + status beside bubble */}
-              <div className="shrink-0 mb-0.5 flex items-center gap-1 text-[10px] text-[var(--wf-text-faint)]">
-                {msg.isMine && msg.status === 'failed' ? (
-                  <button
-                    type="button"
-                    onClick={() => retryFailedMessage(msg)}
-                    title="发送失败，点击重发"
-                    className="text-[#EF4444] hover:opacity-80 cursor-pointer flex items-center gap-0.5 font-medium"
-                  >
-                    <AlertCircle className="w-3.5 h-3.5" />
-                    重发
-                  </button>
-                ) : (
-                  <>
-                    <span>{formatMsgTime(msg.createdAt)}</span>
-                    {msg.isMine && msg.status === 'sending' && <span>发送中</span>}
-                    {msg.isMine &&
-                      activeConversation.convType === 'direct' &&
-                      msg.status === 'sent' && <span>未读</span>}
-                    {msg.isMine &&
-                      activeConversation.convType === 'direct' &&
-                      msg.status === 'read' && (
-                        <span
-                          className="text-[var(--wf-accent)] inline-flex items-center gap-0.5"
-                          title="对方已读"
+                  ) : msg.msgType === 'file' && msg.mediaId ? (
+                    <FileMessageCard
+                      mediaId={msg.mediaId}
+                      token={token}
+                      fileName={mediaMeta.fileName || msg.content || '未命名文件'}
+                      size={mediaMeta.size}
+                      isMine={msg.isMine}
+                      onNotify={showToast}
+                      onError={showToast}
+                    />
+                  ) : (() => {
+                      const sticker = parseStickerMessage(textBody);
+                      if (sticker) {
+                        return <StickerArt sticker={sticker} size="lg" />;
+                      }
+                      const forwardBundle = parseForwardedBundle(textBody);
+                      if (forwardBundle) {
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => setForwardDetailBundle(forwardBundle)}
+                            className="w-[248px] max-w-full bg-white border border-[var(--wf-border)] hover:border-[var(--wf-accent)] rounded-2xl p-3 text-left shadow-[0_2px_8px_rgba(15,23,42,0.04)] transition-colors cursor-pointer"
+                          >
+                            <div className="text-[13px] font-semibold text-[var(--wf-text)] truncate mb-1.5">
+                              {forwardBundle.title}
+                            </div>
+                            <div className="space-y-0.5 text-[11px] text-[var(--wf-text-muted)]">
+                              {forwardBundle.items.slice(0, 3).map((it, i) => {
+                                const prevText =
+                                  it.msgType === 'image'
+                                    ? '[图片]'
+                                    : it.msgType === 'voice'
+                                    ? '[语音]'
+                                    : it.msgType === 'file'
+                                    ? `[文件] ${it.mediaMeta?.fileName || it.content}`
+                                    : formatMessagePreview(it.content);
+                                return (
+                                  <div key={i} className="truncate">
+                                    {it.sender}：{prevText}
+                                  </div>
+                                );
+                              })}
+                              {forwardBundle.items.length > 3 && (
+                                <div className="text-[10px] text-[var(--wf-text-faint)]">
+                                  ...等共 {forwardBundle.items.length} 条记录
+                                </div>
+                              )}
+                            </div>
+                            <div className="mt-2 pt-1.5 border-t border-[var(--wf-border)] text-[10px] text-[var(--wf-text-faint)] flex items-center gap-1">
+                              <Layers className="w-3 h-3" />
+                              聊天记录
+                            </div>
+                          </button>
+                        );
+                      }
+                      return (
+                        <div
+                          className={`px-3.5 py-2.5 rounded-[18px] text-[13.5px] leading-[1.55] whitespace-pre-wrap break-words select-text ${
+                            msg.isMine
+                              ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)]'
+                              : 'bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]'
+                          }`}
                         >
-                          <CheckCheck className="w-3 h-3" />
-                        </span>
-                      )}
-                  </>
-                )}
-              </div>
-            </div>
+                          {renderTextWithMentions(
+                            textBody,
+                            activeConversation.convType === 'group',
+                            msg.isMine,
+                          )}
+                        </div>
+                      );
+                    })()}
+                </div>
 
-            {parsedQuote && (
-              <button
-                type="button"
-                onClick={() => scrollToMessage(parsedQuote.clientMsgId)}
-                className="mt-1 px-2.5 py-1.5 rounded-xl bg-[#EEF2F6] hover:bg-[#E2E8F0] text-[11px] text-[#475569] text-left max-w-full line-clamp-2 cursor-pointer transition-colors"
-                title="点击定位原消息"
-              >
-                <span className="font-medium text-[#334155]">{parsedQuote.sender}：</span>
-                <span>{parsedQuote.preview}</span>
-              </button>
-            )}
+                {/* Subtle timestamp + status beside bubble */}
+                <div className="shrink-0 mb-0.5 flex items-center gap-1 text-[10px] text-[var(--wf-text-faint)]">
+                  {msg.isMine && msg.status === 'failed' ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void retryFailedMessage(msg);
+                      }}
+                      title="发送失败，点击重发"
+                      className="text-[#EF4444] hover:opacity-80 cursor-pointer flex items-center gap-0.5 font-medium"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      重发
+                    </button>
+                  ) : (
+                    <>
+                      <span>{formatMsgTime(msg.createdAt)}</span>
+                      {msg.isMine && msg.status === 'sending' && <span>发送中</span>}
+                      {msg.isMine &&
+                        !isFileHelperConv(activeConversation.convId, currentUser.id) &&
+                        activeConversation.convType === 'direct' &&
+                        msg.status === 'sent' && <span>未读</span>}
+                      {msg.isMine &&
+                        !isFileHelperConv(activeConversation.convId, currentUser.id) &&
+                        activeConversation.convType === 'direct' &&
+                        msg.status === 'read' && (
+                          <span
+                            className="text-[var(--wf-accent)] inline-flex items-center gap-0.5"
+                            title="对方已读"
+                          >
+                            <CheckCheck className="w-3 h-3" />
+                          </span>
+                        )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {parsedQuote && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    scrollToMessage(parsedQuote.clientMsgId);
+                  }}
+                  className="mt-1 px-2.5 py-1.5 rounded-xl bg-[#EEF2F6] hover:bg-[#E2E8F0] text-[11px] text-[#475569] text-left max-w-full line-clamp-2 cursor-pointer transition-colors"
+                  title="点击定位原消息"
+                >
+                  <span className="font-medium text-[#334155]">{parsedQuote.sender}：</span>
+                  <span>{parsedQuote.preview}</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </React.Fragment>
@@ -843,6 +1228,8 @@ export const ChatWindow: React.FC = () => {
           <div className="flex items-center gap-3 min-w-0">
             {activeGroup ? (
               <GroupAvatar members={activeGroup.members} size="sm" />
+            ) : isFileHelperConv(activeConversation.convId, currentUser.id) ? (
+              <FileHelperAvatar size="sm" />
             ) : (
               <Avatar
                 name={activeConversation.title}
@@ -862,8 +1249,21 @@ export const ChatWindow: React.FC = () => {
                   </span>
                 )}
               </div>
-              <div className="text-[11px] text-[var(--wf-text-muted)]">
-                {activeGroup ? '群聊' : '在线'}
+              <div className="text-[11px] text-[var(--wf-text-muted)] flex items-center gap-1.5">
+                {activeGroup ? (
+                  <span>群聊</span>
+                ) : isFileHelperConv(activeConversation.convId, currentUser.id) ? (
+                  <span>可在多设备间互传文字、图片与文件</span>
+                ) : typingConvIds.has(activeConversation.convId) ? (
+                  <span className="text-[var(--wf-accent)] font-medium">对方正在输入...</span>
+                ) : onlineUserIds.has(activeConversation.targetId) ? (
+                  <>
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
+                    <span className="text-[#16A34A]">在线</span>
+                  </>
+                ) : (
+                  <span>离线</span>
+                )}
               </div>
             </div>
           </div>
@@ -895,9 +1295,104 @@ export const ChatWindow: React.FC = () => {
           <div ref={listEndRef} />
         </div>
 
-        {/* Minimal Pill Composer */}
-        <div className="px-6 pb-5 pt-2 shrink-0 bg-[var(--wf-canvas)]">
-          {recording ? (
+        {/* Minimal Pill Composer or Multi-Select Action Bar */}
+        <div className="px-6 pb-5 pt-2 shrink-0 bg-[var(--wf-canvas)] relative">
+          {mentionState && mentionOptions.length > 0 && !multiSelectMode && !recording && (
+            <div className="absolute left-6 bottom-full mb-1.5 z-30 w-56 max-h-52 overflow-y-auto bg-white border border-[var(--wf-border)] rounded-2xl shadow-[0_14px_34px_rgba(15,23,42,0.12)] p-1.5 space-y-0.5">
+              <div className="px-2.5 py-1 text-[10px] font-medium text-[var(--wf-text-faint)]">
+                选择要 @ 的成员
+              </div>
+              {mentionOptions.map((opt, idx) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    insertMentionOption(opt.nickname);
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-xl flex items-center gap-2 text-left text-xs cursor-pointer ${
+                    idx === mentionIndex
+                      ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)] font-semibold'
+                      : 'hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)]'
+                  }`}
+                >
+                  <Avatar
+                    name={opt.isAll ? '@' : opt.nickname}
+                    color={opt.avatarColor}
+                    avatarMediaId={opt.avatarMediaId}
+                    size="xs"
+                  />
+                  <span className="truncate">
+                    {opt.isAll ? '@所有人' : opt.nickname}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {multiSelectMode ? (
+            <div className="bg-[var(--wf-sidebar)] border border-[var(--wf-border)] rounded-[24px] px-4 py-3 flex items-center justify-between gap-3">
+              <span className="text-xs font-medium text-[var(--wf-text-muted)]">
+                已选 <span className="font-bold text-[var(--wf-text)]">{selectedMessagesList.length}</span> 条消息
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={selectedMessagesList.length === 0}
+                  onClick={() =>
+                    setForwardDialog({
+                      mode: 'single',
+                      msgs: selectedMessagesList,
+                      summary: describeForwardSummary(selectedMessagesList, 'single'),
+                    })
+                  }
+                  className="px-3 py-1.5 rounded-full bg-white border border-[var(--wf-border)] hover:bg-[var(--wf-canvas)] disabled:opacity-45 text-xs font-medium text-[var(--wf-text)] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Forward className="w-3.5 h-3.5" />
+                  逐条转发
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedMessagesList.length === 0}
+                  onClick={() =>
+                    setForwardDialog({
+                      mode: 'merged',
+                      msgs: selectedMessagesList,
+                      summary: describeForwardSummary(selectedMessagesList, 'merged'),
+                    })
+                  }
+                  className="px-3 py-1.5 rounded-full bg-[var(--wf-accent)] hover:bg-[var(--wf-accent-hover)] disabled:opacity-45 text-xs font-semibold text-[var(--wf-accent-text)] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  合并转发
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedMessagesList.length === 0}
+                  onClick={() => {
+                    const ids = selectedMessagesList.map((m) => m.clientMsgId);
+                    setMultiSelectMode(false);
+                    setSelectedMsgIds(new Set());
+                    void deleteLocalMessages(ids);
+                  }}
+                  className="px-3 py-1.5 rounded-full bg-white border border-[#FECACA] hover:bg-[#FEF2F2] disabled:opacity-45 text-xs font-medium text-[#DC2626] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  删除
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMultiSelectMode(false);
+                    setSelectedMsgIds(new Set());
+                  }}
+                  className="px-3 py-1.5 rounded-full text-xs text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] cursor-pointer"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : recording ? (
             <div className="bg-[var(--wf-mine-bg)] border border-[#B8DCFF] rounded-[24px] px-4 py-3 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <span className="w-2.5 h-2.5 rounded-full bg-[#EF4444] animate-pulse" />
@@ -955,7 +1450,13 @@ export const ChatWindow: React.FC = () => {
               <textarea
                 ref={textareaRef}
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={handleDraftChange}
+                onClick={(e) =>
+                  updateMentionFromCursor(
+                    e.currentTarget.value,
+                    e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+                  )
+                }
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 rows={2}
@@ -1068,8 +1569,11 @@ export const ChatWindow: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      if (activeConversation.convType !== 'direct') {
-                        showToast('暂仅支持一对一语音通话');
+                      if (
+                        activeConversation.convType !== 'direct' ||
+                        isFileHelperConv(activeConversation.convId, currentUser.id)
+                      ) {
+                        showToast('暂仅支持好友一对一语音通话');
                         return;
                       }
                       void startCall(
@@ -1084,7 +1588,8 @@ export const ChatWindow: React.FC = () => {
                     }}
                     title="语音通话"
                     className={`w-8 h-8 rounded-full flex items-center justify-center ${
-                      activeConversation.convType === 'direct'
+                      activeConversation.convType === 'direct' &&
+                      !isFileHelperConv(activeConversation.convId, currentUser.id)
                         ? 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 cursor-pointer'
                         : 'text-[var(--wf-text-faint)] hover:bg-black/5 cursor-not-allowed'
                     }`}
@@ -1094,8 +1599,11 @@ export const ChatWindow: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      if (activeConversation.convType !== 'direct') {
-                        showToast('暂仅支持一对一视频通话');
+                      if (
+                        activeConversation.convType !== 'direct' ||
+                        isFileHelperConv(activeConversation.convId, currentUser.id)
+                      ) {
+                        showToast('暂仅支持好友一对一视频通话');
                         return;
                       }
                       void startCall(
@@ -1110,7 +1618,8 @@ export const ChatWindow: React.FC = () => {
                     }}
                     title="视频通话"
                     className={`w-8 h-8 rounded-full flex items-center justify-center ${
-                      activeConversation.convType === 'direct'
+                      activeConversation.convType === 'direct' &&
+                      !isFileHelperConv(activeConversation.convId, currentUser.id)
                         ? 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 cursor-pointer'
                         : 'text-[var(--wf-text-faint)] hover:bg-black/5 cursor-not-allowed'
                     }`}
@@ -1154,6 +1663,37 @@ export const ChatWindow: React.FC = () => {
         <ImageLightbox src={lightboxUrl} onClose={() => setLightboxUrl(null)} />
       )}
 
+      {forwardDialog && (
+        <ForwardModal
+          summary={forwardDialog.summary}
+          onConfirm={async (targets) => {
+            const sourceTitle =
+              activeConversation.convType === 'group'
+                ? `${activeConversation.title} 的聊天记录`
+                : isFileHelperConv(activeConversation.convId, currentUser.id)
+                ? '文件传输助手的聊天记录'
+                : `${currentUser.nickname} 与 ${activeConversation.title} 的聊天记录`;
+            await forwardMessages(
+              targets,
+              forwardDialog.msgs,
+              forwardDialog.mode,
+              sourceTitle,
+            );
+            setMultiSelectMode(false);
+            setSelectedMsgIds(new Set());
+          }}
+          onClose={() => setForwardDialog(null)}
+        />
+      )}
+
+      {forwardDetailBundle && (
+        <ForwardDetailModal
+          bundle={forwardDetailBundle}
+          onOpenImage={(url) => setLightboxUrl(url)}
+          onClose={() => setForwardDetailBundle(null)}
+        />
+      )}
+
       {contextMenu && (
         <>
           <div
@@ -1168,7 +1708,7 @@ export const ChatWindow: React.FC = () => {
             className="fixed z-50 w-40 bg-white border border-[var(--wf-border)] rounded-xl shadow-[0_12px_32px_rgba(15,23,42,0.14)] py-1.5 text-xs select-none"
             style={{
               left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 172)),
-              top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 220)),
+              top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 310)),
             }}
           >
             {(contextMenu.msg.msgType === 'text' ||
@@ -1194,6 +1734,24 @@ export const ChatWindow: React.FC = () => {
               <span>引用</span>
             </button>
 
+            <button
+              type="button"
+              onClick={handleForwardMenuAction}
+              className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+            >
+              <Forward className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              <span>转发</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleEnterMultiSelectAction}
+              className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+            >
+              <ListChecks className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              <span>多选</span>
+            </button>
+
             {contextMenu.msg.msgType === 'image' && contextMenu.imgUrl && (
               <>
                 <button
@@ -1215,6 +1773,17 @@ export const ChatWindow: React.FC = () => {
                   </button>
                 )}
               </>
+            )}
+
+            {canRecallMessage(contextMenu.msg) && (
+              <button
+                type="button"
+                onClick={() => void handleRecallMenuAction()}
+                className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+              >
+                <Undo2 className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+                <span>撤回</span>
+              </button>
             )}
 
             <div className="my-1 border-t border-[var(--wf-border)]" />

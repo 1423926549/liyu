@@ -589,6 +589,169 @@ try {
     ),
   );
 
+  // 12. Message recall: direct recall, unauthorized recall rejection, group recall
+  // Drain Charlie's sync queue first
+  const charliePreRecallSync = await jsonReq(srv.url, '/api/sync?since=0', {
+    token: charlieToken,
+  });
+  if (charliePreRecallSync.data.latestSeq > 0) {
+    await jsonReq(srv.url, '/api/sync/ack', {
+      method: 'POST',
+      token: charlieToken,
+      body: { upToSeq: charliePreRecallSync.data.latestSeq },
+    });
+  }
+
+  // Alice recalls her direct message test_dm_1
+  wsAlice.ws.send(
+    JSON.stringify({
+      type: 'recall_message',
+      data: {
+        clientMsgId,
+        convId,
+        convType: 'direct',
+        targetId: charlieUser.id,
+      },
+    }),
+  );
+  const dmRecallAck = await wsAlice.waitFor(
+    (m) => m.type === 'recall_ack' && m.data.clientMsgId === clientMsgId,
+  );
+  assert.equal(dmRecallAck.data.convId, convId);
+  await wsCharlie.waitFor((m) => m.type === 'sync_notify');
+
+  const charlieRecallSync = await jsonReq(srv.url, '/api/sync?since=0', {
+    token: charlieToken,
+  });
+  const dmRecallEvt = charlieRecallSync.data.events.find(
+    (e) => e.eventType === 'message_recalled' && e.payload.clientMsgId === clientMsgId,
+  );
+  assert.ok(dmRecallEvt);
+  assert.equal(dmRecallEvt.payload.senderId, aliceUser.id);
+  assert.equal(dmRecallEvt.payload.convId, convId);
+
+  // Charlie tries to recall Alice's message -> rejected
+  wsCharlie.ws.send(
+    JSON.stringify({
+      type: 'recall_message',
+      data: {
+        clientMsgId,
+        convId,
+        convType: 'direct',
+        targetId: aliceUser.id,
+      },
+    }),
+  );
+  const recallDenied = await wsCharlie.waitFor(
+    (m) => m.type === 'error' && m.clientMsgId === clientMsgId,
+  );
+  assert.equal(recallDenied.code, 'RECALL_NOT_FOUND');
+
+  // Alice recalls her group message test_grp_1
+  wsAlice.ws.send(
+    JSON.stringify({
+      type: 'recall_message',
+      data: {
+        clientMsgId: 'test_grp_1',
+        convId: `grp:${groupId}`,
+        convType: 'group',
+        targetId: groupId,
+      },
+    }),
+  );
+  const grpRecallAck = await wsAlice.waitFor(
+    (m) => m.type === 'recall_ack' && m.data.clientMsgId === 'test_grp_1',
+  );
+  assert.equal(grpRecallAck.data.convId, `grp:${groupId}`);
+  await wsCharlie.waitFor((m) => m.type === 'sync_notify');
+
+  const charlieGrpRecallSync = await jsonReq(srv.url, '/api/sync?since=0', {
+    token: charlieToken,
+  });
+  assert.ok(
+    charlieGrpRecallSync.data.events.some(
+      (e) =>
+        e.eventType === 'message_recalled' &&
+        e.payload.clientMsgId === 'test_grp_1' &&
+        e.payload.convType === 'group',
+    ),
+  );
+
+  // 13. Typing indicator, presence snapshot/update, File Transfer Assistant, friend remark & delete friend
+  // Typing indicator from Alice to Charlie
+  wsAlice.ws.send(
+    JSON.stringify({
+      type: 'typing',
+      data: { convId, targetId: charlieUser.id, isTyping: true },
+    }),
+  );
+  const typingEvt = await wsCharlie.waitFor(
+    (m) => m.type === 'typing' && m.data.fromUserId === aliceUser.id && m.data.isTyping === true,
+  );
+  assert.equal(typingEvt.data.convId, convId);
+
+  // Bob connects and receives presence_snapshot including Alice, and Alice receives presence_update(bob, true/false)
+  const wsBob2 = await connectWs(wsUrl, bobToken);
+  const bobSnap = await wsBob2.waitFor((m) => m.type === 'presence_snapshot');
+  assert.ok(bobSnap.data.onlineUserIds.includes(aliceUser.id));
+  const aliceBobOnline = await wsAlice.waitFor(
+    (m) => m.type === 'presence_update' && m.data.userId === bobUser.id && m.data.online === true,
+  );
+  assert.equal(aliceBobOnline.data.online, true);
+  wsBob2.close();
+  await wsAlice.waitFor(
+    (m) => m.type === 'presence_update' && m.data.userId === bobUser.id && m.data.online === false,
+  );
+
+  // File Transfer Assistant (self-message)
+  const helperConvId = `dm:${aliceUser.id}:${aliceUser.id}`;
+  wsAlice.ws.send(
+    JSON.stringify({
+      type: 'send_message',
+      data: {
+        clientMsgId: 'test_helper_1',
+        convId: helperConvId,
+        convType: 'direct',
+        targetId: aliceUser.id,
+        msgType: 'text',
+        content: '发给文件传输助手的笔记',
+      },
+    }),
+  );
+  const helperAck = await wsAlice.waitFor(
+    (m) => m.type === 'message_ack' && m.data.clientMsgId === 'test_helper_1',
+  );
+  assert.equal(helperAck.data.convId, helperConvId);
+
+  // Friend remark & delete friend (Charlie <-> Alice)
+  const remarkRes = await jsonReq(srv.url, `/api/friends/${charlieUser.id}/remark`, {
+    method: 'PATCH',
+    token: aliceToken,
+    body: { remark: '查理同学' },
+  });
+  assert.equal(remarkRes.status, 200);
+  assert.equal(remarkRes.data.remark, '查理同学');
+
+  const friendsWithRemark = await jsonReq(srv.url, '/api/friends', { token: aliceToken });
+  const charlieEntry = friendsWithRemark.data.friends.find((f) => f.id === charlieUser.id);
+  assert.equal(charlieEntry.remark, '查理同学');
+
+  const delFriendRes = await jsonReq(srv.url, `/api/friends/${charlieUser.id}`, {
+    method: 'DELETE',
+    token: aliceToken,
+  });
+  assert.equal(delFriendRes.status, 200);
+  const aliceAfterDel = await jsonReq(srv.url, '/api/friends', { token: aliceToken });
+  assert.equal(aliceAfterDel.data.friends.some((f) => f.id === charlieUser.id), false);
+  const charlieRemovedSync = await jsonReq(srv.url, '/api/sync?since=0', {
+    token: charlieToken,
+  });
+  assert.ok(
+    charlieRemovedSync.data.events.some(
+      (e) => e.eventType === 'friend_removed' && e.payload.friendId === aliceUser.id,
+    ),
+  );
+
   console.log('ALL SERVER INTEGRATION TESTS PASSED');
 } finally {
   wsAlice?.close();

@@ -549,7 +549,7 @@ function generateDefaultLiyuId(db: DatabaseSync): string {
       if (method === 'GET' && pathname === '/api/friends') {
         const rows = db
           .prepare(
-            `SELECT u.id, u.username, u.wechat_id, u.nickname, u.avatar_color, u.avatar_media_id, u.handle_updated_at, u.signature, u.created_at
+            `SELECT u.id, u.username, u.wechat_id, u.nickname, u.avatar_color, u.avatar_media_id, u.handle_updated_at, u.signature, u.created_at, f.remark
              FROM friendships f
              JOIN users u ON u.id = f.friend_id
              WHERE f.user_id = ?
@@ -565,9 +565,74 @@ function generateDefaultLiyuId(db: DatabaseSync): string {
           handle_updated_at: number | null;
           signature: string;
           created_at: number;
+          remark: string | null;
         }>;
-        const friends: UserProfile[] = rows.map(mapUserRow);
+        const friends: UserProfile[] = rows.map((r) => ({
+          ...mapUserRow(r),
+          remark: r.remark || '',
+        }));
         sendJson(res, 200, { friends });
+        return;
+      }
+
+      // Update friend remark
+      const friendRemarkMatch = pathname.match(/^\/api\/friends\/([a-zA-Z0-9_-]+)\/remark$/);
+      if (method === 'PATCH' && friendRemarkMatch) {
+        const friendId = friendRemarkMatch[1];
+        const exists = db
+          .prepare(`SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?`)
+          .get(auth.userId, friendId);
+        if (!exists) {
+          sendError(res, 404, '对方不是你的好友');
+          return;
+        }
+        const body = await readJsonBody<{ remark?: string }>(req);
+        const remark = (body.remark ?? '').trim().slice(0, 32);
+        db.prepare(`UPDATE friendships SET remark = ? WHERE user_id = ? AND friend_id = ?`).run(
+          remark,
+          auth.userId,
+          friendId,
+        );
+        sendJson(res, 200, { ok: true, friendId, remark });
+        return;
+      }
+
+      // Remove friend
+      const deleteFriendMatch = pathname.match(/^\/api\/friends\/([a-zA-Z0-9_-]+)$/);
+      if (method === 'DELETE' && deleteFriendMatch && deleteFriendMatch[1] !== 'requests') {
+        const friendId = deleteFriendMatch[1];
+        const exists = db
+          .prepare(`SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?`)
+          .get(auth.userId, friendId);
+        if (!exists) {
+          sendError(res, 404, '对方不是你的好友');
+          return;
+        }
+        const now = Date.now();
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare(`DELETE FROM friendships WHERE user_id = ? AND friend_id = ?`).run(
+            auth.userId,
+            friendId,
+          );
+          db.prepare(`DELETE FROM friendships WHERE user_id = ? AND friend_id = ?`).run(
+            friendId,
+            auth.userId,
+          );
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+        const seq = enqueueRelayEvent(
+          db,
+          friendId,
+          'friend_removed',
+          { friendId: auth.userId },
+          now,
+        );
+        wsHub.notifyUser(friendId, seq);
+        sendJson(res, 200, { ok: true, friendId });
         return;
       }
 
@@ -737,6 +802,7 @@ function generateDefaultLiyuId(db: DatabaseSync): string {
             now,
           );
           wsHub.notifyUser(row.from_user_id, seqToRequester);
+          wsHub.syncPresenceForPair(row.from_user_id, row.to_user_id);
 
           sendJson(res, 200, { status: 'accepted', friend: requester });
           return;

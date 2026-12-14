@@ -5,13 +5,16 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { verifyToken } from './auth.ts';
 import { enqueueRelayEvent, getUserById } from './seed.ts';
 import {
+  MESSAGE_RECALL_WINDOW_MS,
   makeDirectConvId,
   makeGroupConvId,
   type CallKind,
   type CallSignalInput,
   type CallSignalPayload,
   type ChatMessagePayload,
+  type MessageRecalledPayload,
   type ReadReceiptPayload,
+  type RecallMessageInput,
   type SendMessageInput,
   type WsClientEvent,
   type WsServerEvent,
@@ -32,6 +35,7 @@ interface AuthedSocket extends WebSocket {
 
 export interface WsHub {
   notifyUser: (userId: string, latestSeq: number) => void;
+  syncPresenceForPair: (userA: string, userB: string) => void;
   close: () => Promise<void>;
 }
 
@@ -152,6 +156,38 @@ export function attachWsServer(
     }
   }
 
+  function getFriendIds(userId: string): string[] {
+    const rows = db
+      .prepare(`SELECT friend_id FROM friendships WHERE user_id = ?`)
+      .all(userId) as Array<{ friend_id: string }>;
+    return rows.map((r) => r.friend_id);
+  }
+
+  function broadcastPresence(userId: string, online: boolean): void {
+    const friendIds = getFriendIds(userId);
+    for (const fid of friendIds) {
+      pushToUserSockets(fid, {
+        type: 'presence_update',
+        data: { userId, online },
+      });
+    }
+  }
+
+  function syncPresenceForPair(userA: string, userB: string): void {
+    if (connections.has(userB)) {
+      pushToUserSockets(userA, {
+        type: 'presence_update',
+        data: { userId: userB, online: true },
+      });
+    }
+    if (connections.has(userA)) {
+      pushToUserSockets(userB, {
+        type: 'presence_update',
+        data: { userId: userA, online: true },
+      });
+    }
+  }
+
   function handleSendMessage(ws: AuthedSocket, data: SendMessageInput): void {
     const senderId = ws.userId;
     if (!senderId) {
@@ -238,7 +274,9 @@ export function attachWsServer(
         return;
       }
       convId = makeDirectConvId(senderId, data.targetId);
-      recipients.push(data.targetId);
+      if (data.targetId !== senderId) {
+        recipients.push(data.targetId);
+      }
     } else if (data.convType === 'group') {
       const isMember = db
         .prepare(`SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?`)
@@ -335,6 +373,156 @@ export function attachWsServer(
     }
   }
 
+  function handleRecallMessage(ws: AuthedSocket, data: RecallMessageInput): void {
+    const senderId = ws.userId;
+    if (!senderId) {
+      sendJson(ws, { type: 'error', code: 'UNAUTHORIZED', message: 'Not authenticated' });
+      return;
+    }
+
+    if (!data || !data.clientMsgId || !data.targetId || !data.convType) {
+      sendJson(ws, {
+        type: 'error',
+        code: 'RECALL_INVALID',
+        message: '缺少撤回消息必要参数',
+        clientMsgId: data?.clientMsgId,
+      });
+      return;
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT server_msg_id, created_at FROM msg_dedup WHERE sender_id = ? AND client_msg_id = ?`,
+      )
+      .get(senderId, data.clientMsgId) as
+      | { server_msg_id: string; created_at: number }
+      | undefined;
+
+    if (!existing) {
+      sendJson(ws, {
+        type: 'error',
+        code: 'RECALL_NOT_FOUND',
+        message: '消息不存在或无权撤回',
+        clientMsgId: data.clientMsgId,
+      });
+      return;
+    }
+
+    const now = Date.now();
+    if (now - Number(existing.created_at) > MESSAGE_RECALL_WINDOW_MS + 5_000) {
+      sendJson(ws, {
+        type: 'error',
+        code: 'RECALL_EXPIRED',
+        message: '发送超过 2 分钟的消息无法撤回',
+        clientMsgId: data.clientMsgId,
+      });
+      return;
+    }
+
+    let convId = '';
+    const recipients: string[] = [];
+
+    if (data.convType === 'direct') {
+      const isFriend = db
+        .prepare(`SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?`)
+        .get(senderId, data.targetId);
+      if (!isFriend && senderId !== data.targetId) {
+        sendJson(ws, {
+          type: 'error',
+          code: 'RECALL_FORBIDDEN',
+          message: '对方已不是好友，无法撤回该会话消息',
+          clientMsgId: data.clientMsgId,
+        });
+        return;
+      }
+      convId = makeDirectConvId(senderId, data.targetId);
+      if (data.targetId !== senderId) {
+        recipients.push(data.targetId);
+      }
+    } else if (data.convType === 'group') {
+      const isMember = db
+        .prepare(`SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?`)
+        .get(data.targetId, senderId);
+      if (!isMember) {
+        sendJson(ws, {
+          type: 'error',
+          code: 'RECALL_FORBIDDEN',
+          message: '你已不在该群聊中，无法撤回消息',
+          clientMsgId: data.clientMsgId,
+        });
+        return;
+      }
+      convId = makeGroupConvId(data.targetId);
+      const memberRows = db
+        .prepare(`SELECT user_id FROM group_members WHERE group_id = ?`)
+        .all(data.targetId) as Array<{ user_id: string }>;
+      for (const row of memberRows) {
+        if (row.user_id !== senderId) {
+          recipients.push(row.user_id);
+        }
+      }
+    } else {
+      sendJson(ws, {
+        type: 'error',
+        code: 'RECALL_INVALID',
+        message: 'Unsupported conversation type',
+        clientMsgId: data.clientMsgId,
+      });
+      return;
+    }
+
+    const senderProfile = getUserById(db, senderId);
+    const payload: MessageRecalledPayload = {
+      convId,
+      convType: data.convType,
+      targetId: data.targetId,
+      clientMsgId: data.clientMsgId,
+      serverMsgId: existing.server_msg_id,
+      senderId,
+      senderNickname: senderProfile?.nickname || '对方',
+      recalledAt: now,
+    };
+
+    const recipientSeqs: Array<{ userId: string; seq: number }> = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const recipientId of recipients) {
+        const seq = enqueueRelayEvent(db, recipientId, 'message_recalled', payload, now);
+        recipientSeqs.push({ userId: recipientId, seq });
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      sendJson(ws, {
+        type: 'error',
+        code: 'RECALL_FAILED',
+        message: err instanceof Error ? err.message : '撤回同步失败',
+        clientMsgId: data.clientMsgId,
+      });
+      return;
+    }
+
+    sendJson(ws, {
+      type: 'recall_ack',
+      data: {
+        clientMsgId: data.clientMsgId,
+        serverMsgId: existing.server_msg_id,
+        convId,
+        recalledAt: now,
+      },
+    });
+
+    const senderSockets = connections.get(senderId);
+    if (senderSockets && senderSockets.size > 1) {
+      const seq = enqueueRelayEvent(db, senderId, 'message_recalled', payload, now);
+      notifyUser(senderId, seq);
+    }
+
+    for (const item of recipientSeqs) {
+      notifyUser(item.userId, item.seq);
+    }
+  }
+
   function handleMarkRead(
     ws: AuthedSocket,
     data: { convId: string; peerId: string; upToTs: number },
@@ -356,6 +544,28 @@ export function attachWsServer(
     };
     const seq = enqueueRelayEvent(db, data.peerId, 'read_receipt', payload);
     notifyUser(data.peerId, seq);
+  }
+
+  function handleTyping(
+    ws: AuthedSocket,
+    data: { convId: string; targetId: string; isTyping: boolean },
+  ): void {
+    const fromUserId = ws.userId;
+    if (!fromUserId || !data?.targetId || data.targetId === fromUserId) return;
+
+    const isFriend = db
+      .prepare(`SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?`)
+      .get(fromUserId, data.targetId);
+    if (!isFriend) return;
+
+    pushToUserSockets(data.targetId, {
+      type: 'typing',
+      data: {
+        convId: makeDirectConvId(fromUserId, data.targetId),
+        fromUserId,
+        isTyping: Boolean(data.isTyping),
+      },
+    });
   }
 
   function handleCallSignal(ws: AuthedSocket, data: CallSignalInput): void {
@@ -488,9 +698,16 @@ export function attachWsServer(
           return;
         }
         unregisterSocket(socket);
+        const wasOnline = connections.has(verified.sub);
         socket.userId = verified.sub;
         registerSocket(verified.sub, socket);
         sendJson(socket, { type: 'auth_ok', userId: verified.sub });
+
+        const onlineUserIds = getFriendIds(verified.sub).filter((id) => connections.has(id));
+        sendJson(socket, { type: 'presence_snapshot', data: { onlineUserIds } });
+        if (!wasOnline) {
+          broadcastPresence(verified.sub, true);
+        }
         return;
       }
 
@@ -510,8 +727,12 @@ export function attachWsServer(
 
       if (msg.type === 'send_message') {
         handleSendMessage(socket, msg.data);
+      } else if (msg.type === 'recall_message') {
+        handleRecallMessage(socket, msg.data);
       } else if (msg.type === 'mark_read') {
         handleMarkRead(socket, msg.data);
+      } else if (msg.type === 'typing') {
+        handleTyping(socket, msg.data);
       } else if (msg.type === 'call_signal') {
         handleCallSignal(socket, msg.data);
       }
@@ -521,6 +742,7 @@ export function attachWsServer(
       const uid = socket.userId;
       unregisterSocket(socket);
       if (uid && !connections.has(uid)) {
+        broadcastPresence(uid, false);
         const session = findUserActiveCall(uid);
         if (session) {
           activeCalls.delete(session.callId);
@@ -545,6 +767,7 @@ export function attachWsServer(
 
   return {
     notifyUser,
+    syncPresenceForPair,
     close: () =>
       new Promise<void>((resolve) => {
         for (const client of wss.clients) {

@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Edit3, Plus, X } from 'lucide-react';
-import type { GroupInfo } from '../../../shared/protocol.ts';
+import { BellOff, Check, Edit3, Pin, Plus, Trash2, X } from 'lucide-react';
+import { isFileHelperConv, type GroupInfo } from '../../../shared/protocol.ts';
 import { api } from '../services/api.ts';
 import type { LocalConversation } from '../services/localDb.ts';
-import { useApp } from '../stores/AppContext.tsx';
-import { Avatar } from './Avatar.tsx';
+import { getFriendDisplayName, useApp } from '../stores/AppContext.tsx';
+import { Avatar, FileHelperAvatar } from './Avatar.tsx';
 
 interface GroupInfoDrawerProps {
   conversation: LocalConversation;
@@ -17,11 +17,40 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
   group,
   onClose,
 }) => {
-  const { token, friends, refreshDirectory, showToast } = useApp();
+  const {
+    token,
+    currentUser,
+    friends,
+    onlineUserIds,
+    refreshDirectory,
+    togglePinConversation,
+    toggleMuteConversation,
+    deleteConversation,
+    updateFriendRemark,
+    deleteFriend,
+    showToast,
+  } = useApp();
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(group?.name || conversation.title);
   const [inviting, setInviting] = useState(false);
   const [inviteIds, setInviteIds] = useState<Set<string>>(new Set());
+  const [editingRemark, setEditingRemark] = useState(false);
+  const [remarkInput, setRemarkInput] = useState('');
+  const [confirmDeleteFriend, setConfirmDeleteFriend] = useState(false);
+
+  const isHelper = Boolean(
+    currentUser && isFileHelperConv(conversation.convId, currentUser.id),
+  );
+  const directFriend = useMemo(() => {
+    if (group || isHelper) return null;
+    return friends.find((f) => f.id === conversation.targetId) ?? null;
+  }, [group, isHelper, friends, conversation.targetId]);
+
+  useEffect(() => {
+    setEditingRemark(false);
+    setConfirmDeleteFriend(false);
+    setRemarkInput(directFriend?.remark || '');
+  }, [conversation.convId, directFriend?.remark]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -201,15 +230,191 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
               )}
             </div>
           </>
-        ) : (
+        ) : isHelper ? (
           <div className="flex items-center gap-3 bg-white p-3 rounded-xl border border-[var(--wf-border)]">
-            <Avatar name={conversation.title} color={conversation.avatarColor} />
-            <div>
+            <FileHelperAvatar />
+            <div className="min-w-0">
               <div className="text-sm font-semibold text-[var(--wf-text)]">
                 {conversation.title}
               </div>
-              <div className="text-xs text-[var(--wf-text-muted)]">单聊会话</div>
+              <div className="text-xs text-[var(--wf-text-muted)]">
+                多端互传文件、图片与备忘
+              </div>
             </div>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center gap-3 bg-white p-3 rounded-xl border border-[var(--wf-border)]">
+              <div className="relative shrink-0">
+                <Avatar
+                  name={conversation.title}
+                  color={conversation.avatarColor}
+                  avatarMediaId={directFriend?.avatarMediaId}
+                />
+                {onlineUserIds.has(conversation.targetId) && (
+                  <span className="absolute -right-0.5 -bottom-0.5 w-2.5 h-2.5 rounded-full bg-[#22C55E] ring-2 ring-white" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-semibold text-[var(--wf-text)] truncate">
+                  {directFriend ? getFriendDisplayName(directFriend) : conversation.title}
+                </div>
+                <div className="text-xs text-[var(--wf-text-muted)]">
+                  {onlineUserIds.has(conversation.targetId) ? '当前在线' : '当前离线'}
+                </div>
+              </div>
+            </div>
+
+            {directFriend && (
+              <div className="bg-white p-3 rounded-xl border border-[var(--wf-border)] space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[var(--wf-text-muted)]">备注名</span>
+                  {!editingRemark && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRemarkInput(directFriend.remark || '');
+                        setEditingRemark(true);
+                      }}
+                      className="text-[var(--wf-accent)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Edit3 className="w-3 h-3" />
+                      {directFriend.remark?.trim() || '设置'}
+                    </button>
+                  )}
+                </div>
+                {editingRemark && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={remarkInput}
+                      onChange={(e) => setRemarkInput(e.target.value)}
+                      placeholder="输入备注名"
+                      maxLength={32}
+                      className="flex-1 px-2 py-1 text-xs bg-[var(--wf-input-bg)] border border-[var(--wf-accent)] rounded-lg focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void updateFriendRemark(directFriend.id, remarkInput)
+                          .then(() => setEditingRemark(false))
+                          .catch((err) =>
+                            showToast(err instanceof Error ? err.message : '保存失败'),
+                          );
+                      }}
+                      className="px-2 py-1 text-[11px] bg-[var(--wf-accent)] text-[var(--wf-accent-text)] rounded-lg cursor-pointer"
+                    >
+                      保存
+                    </button>
+                  </div>
+                )}
+                {directFriend.remark?.trim() && (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-[var(--wf-text-muted)]">昵称</span>
+                    <span className="text-[var(--wf-text)] truncate max-w-[140px]">
+                      {directFriend.nickname}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[var(--wf-text-muted)]">梨语号</span>
+                  <span className="text-[var(--wf-text)]">{directFriend.wechatId}</span>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Conversation toggles: Pin & Mute */}
+        <div className="pt-3 border-t border-[var(--wf-border)] space-y-2">
+          <button
+            type="button"
+            onClick={() =>
+              void togglePinConversation(conversation.convId, !conversation.pinned)
+            }
+            className="w-full bg-white px-3 py-2.5 rounded-xl border border-[var(--wf-border)] flex items-center justify-between text-xs hover:bg-white/80 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2 text-[var(--wf-text)] font-medium">
+              <Pin className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              置顶聊天
+            </span>
+            <span
+              className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center ${
+                conversation.pinned ? 'bg-[var(--wf-accent)] justify-end' : 'bg-[#CBD5E1] justify-start'
+              }`}
+            >
+              <span className="w-3.5 h-3.5 rounded-full bg-white shadow-sm" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              void toggleMuteConversation(conversation.convId, !conversation.muted)
+            }
+            className="w-full bg-white px-3 py-2.5 rounded-xl border border-[var(--wf-border)] flex items-center justify-between text-xs hover:bg-white/80 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2 text-[var(--wf-text)] font-medium">
+              <BellOff className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              消息免打扰
+            </span>
+            <span
+              className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center ${
+                conversation.muted ? 'bg-[var(--wf-accent)] justify-end' : 'bg-[#CBD5E1] justify-start'
+              }`}
+            >
+              <span className="w-3.5 h-3.5 rounded-full bg-white shadow-sm" />
+            </span>
+          </button>
+        </div>
+
+        {!isHelper && (
+          <div className="pt-2 space-y-2">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                void deleteConversation(conversation.convId);
+              }}
+              className="w-full px-3 py-2 rounded-xl bg-white border border-[var(--wf-border)] hover:bg-[#FEF2F2] hover:border-[#FECACA] text-[#DC2626] text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              删除聊天记录
+            </button>
+
+            {directFriend && (
+              confirmDeleteFriend ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      void deleteFriend(directFriend.id).catch((err) =>
+                        showToast(err instanceof Error ? err.message : '删除好友失败'),
+                      );
+                    }}
+                    className="flex-1 py-2 rounded-xl bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    确认删除好友
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteFriend(false)}
+                    className="px-3 py-2 rounded-xl bg-white border border-[var(--wf-border)] text-xs text-[var(--wf-text-muted)] cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteFriend(true)}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[var(--wf-border)] hover:bg-[#FEF2F2] text-[var(--wf-text-muted)] hover:text-[#DC2626] text-xs font-medium cursor-pointer transition-colors"
+                >
+                  删除好友
+                </button>
+              )
+            )}
           </div>
         )}
       </div>

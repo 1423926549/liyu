@@ -160,10 +160,56 @@ export function parseQuotedMessage(content: string): {
   return { quote: null, body: content };
 }
 
+export interface ForwardedMessageItem {
+  sender: string;
+  msgType: 'text' | 'image' | 'voice' | 'file';
+  content: string;
+  mediaId?: string | null;
+  mediaMeta?: {
+    mimeType?: string;
+    size?: number;
+    fileName?: string;
+    durationSec?: number;
+  };
+  createdAt: number;
+}
+
+export interface ForwardedBundle {
+  title: string;
+  items: ForwardedMessageItem[];
+}
+
+const FORWARD_PREFIX = '[liyu_forward:';
+
+export function encodeForwardedBundle(bundle: ForwardedBundle): string {
+  return `${FORWARD_PREFIX}${JSON.stringify(bundle)}]`;
+}
+
+export function parseForwardedBundle(content: string): ForwardedBundle | null {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith(FORWARD_PREFIX) || !trimmed.endsWith(']')) {
+    return null;
+  }
+  const jsonPart = trimmed.slice(FORWARD_PREFIX.length, -1);
+  try {
+    const parsed = JSON.parse(jsonPart) as Partial<ForwardedBundle>;
+    if (typeof parsed.title === 'string' && Array.isArray(parsed.items)) {
+      return {
+        title: parsed.title,
+        items: parsed.items,
+      };
+    }
+  } catch {
+    // ignore malformed forward bundle
+  }
+  return null;
+}
+
 export function formatMessagePreview(content: string): string {
   const { body } = parseQuotedMessage(content);
   const sticker = parseStickerMessage(body);
   if (sticker) return `[表情包 · ${sticker.label}]`;
+  if (parseForwardedBundle(body)) return '[聊天记录]';
   return body;
 }
 

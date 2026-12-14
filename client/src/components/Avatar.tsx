@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { FolderSync } from 'lucide-react';
 import type { GroupMemberInfo } from '../../../shared/protocol.ts';
 import { getMediaUrl } from '../services/api.ts';
 import { useApp } from '../stores/AppContext.tsx';
@@ -111,6 +112,21 @@ export const GroupAvatar: React.FC<GroupAvatarProps> = ({ members, size = 'md' }
           </div>
         );
       })}
+    </div>
+  );
+};
+
+export const FileHelperAvatar: React.FC<{ size?: 'sm' | 'md' | 'lg' }> = ({
+  size = 'md',
+}) => {
+  const iconClass =
+    size === 'lg' ? 'w-7 h-7' : size === 'sm' ? 'w-4 h-4' : 'w-5 h-5';
+  return (
+    <div
+      className={`${SIZE_CLASS[size]} bg-[#D1FAE5] text-[#059669] flex items-center justify-center shrink-0 select-none`}
+      title="文件传输助手"
+    >
+      <FolderSync className={iconClass} />
     </div>
   );
 };

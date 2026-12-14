@@ -1,6 +1,7 @@
 import type {
   CallSignalInput,
   CallSignalPayload,
+  RecallMessageInput,
   SendMessageInput,
   WsClientEvent,
   WsServerEvent,
@@ -19,6 +20,15 @@ export interface WsListeners {
     createdAt: number;
     status: 'sent';
   }) => void;
+  onRecallAck?: (data: {
+    clientMsgId: string;
+    serverMsgId?: string | null;
+    convId: string;
+    recalledAt: number;
+  }) => void;
+  onPresenceSnapshot?: (onlineUserIds: string[]) => void;
+  onPresenceUpdate?: (data: { userId: string; online: boolean }) => void;
+  onTyping?: (data: { convId: string; fromUserId: string; isTyping: boolean }) => void;
   onError?: (err: { code: string; message: string; clientMsgId?: string }) => void;
 }
 
@@ -76,8 +86,16 @@ class WsClient {
     return this.send({ type: 'send_message', data });
   }
 
+  sendRecallMessage(data: RecallMessageInput): boolean {
+    return this.send({ type: 'recall_message', data });
+  }
+
   sendMarkRead(convId: string, peerId: string, upToTs: number): boolean {
     return this.send({ type: 'mark_read', data: { convId, peerId, upToTs } });
+  }
+
+  sendTyping(convId: string, targetId: string, isTyping: boolean): boolean {
+    return this.send({ type: 'typing', data: { convId, targetId, isTyping } });
   }
 
   sendCallSignal(data: CallSignalInput): boolean {
@@ -146,6 +164,14 @@ class WsClient {
         this.listeners.onSyncNotify?.(msg.latestSeq);
       } else if (msg.type === 'message_ack') {
         this.listeners.onMessageAck?.(msg.data);
+      } else if (msg.type === 'recall_ack') {
+        this.listeners.onRecallAck?.(msg.data);
+      } else if (msg.type === 'presence_snapshot') {
+        this.listeners.onPresenceSnapshot?.(msg.data.onlineUserIds);
+      } else if (msg.type === 'presence_update') {
+        this.listeners.onPresenceUpdate?.(msg.data);
+      } else if (msg.type === 'typing') {
+        this.listeners.onTyping?.(msg.data);
       } else if (msg.type === 'call_signal') {
         this.callHandlers.onCallSignal?.(msg.data);
       } else if (msg.type === 'call_error') {

@@ -10,6 +10,8 @@ export interface LocalConversation {
   lastMsgTime: number;
   unreadCount: number;
   pinned: boolean;
+  muted?: boolean;
+  hasMention?: boolean;
   updatedAt: number;
 }
 
@@ -35,6 +37,7 @@ export interface LocalContact {
   username: string;
   wechatId: string;
   nickname: string;
+  remark?: string | null;
   avatarColor: string;
   avatarMediaId?: string | null;
   signature: string;
@@ -158,7 +161,9 @@ export const localDb = {
             ? conv.lastMsgPreview
             : prev.lastMsgPreview,
         lastMsgTime: Math.max(prev.lastMsgTime, conv.lastMsgTime),
-        pinned: conv.pinned,
+        pinned: prev.pinned,
+        muted: prev.muted ?? false,
+        hasMention: prev.hasMention ?? false,
         updatedAt: Math.max(prev.updatedAt, conv.updatedAt),
       };
     }
@@ -184,8 +189,52 @@ export const localDb = {
     const store = readBrowserStore();
     if (store.conversations[convId]) {
       store.conversations[convId].unreadCount = 0;
+      store.conversations[convId].hasMention = false;
       writeBrowserStore(store);
     }
+  },
+
+  async setConversationPinned(convId: string, pinned: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke('set_conversation_pinned', { convId, pinned });
+    }
+    const store = readBrowserStore();
+    if (store.conversations[convId]) {
+      store.conversations[convId].pinned = pinned;
+      writeBrowserStore(store);
+    }
+  },
+
+  async setConversationMuted(convId: string, muted: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke('set_conversation_muted', { convId, muted });
+    }
+    const store = readBrowserStore();
+    if (store.conversations[convId]) {
+      store.conversations[convId].muted = muted;
+      writeBrowserStore(store);
+    }
+  },
+
+  async setConversationMention(convId: string, hasMention: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke('set_conversation_mention', { convId, hasMention });
+    }
+    const store = readBrowserStore();
+    if (store.conversations[convId]) {
+      store.conversations[convId].hasMention = hasMention;
+      writeBrowserStore(store);
+    }
+  },
+
+  async deleteConversation(convId: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke('delete_conversation', { convId });
+    }
+    const store = readBrowserStore();
+    delete store.conversations[convId];
+    store.messages = store.messages.filter((m) => m.convId !== convId);
+    writeBrowserStore(store);
   },
 
   async insertOrUpdateMessage(
@@ -304,15 +353,28 @@ export const localDb = {
     if (isTauriRuntime()) {
       return invoke('delete_message', { clientMsgId });
     }
+    await this.deleteMessages([clientMsgId]);
+  },
+
+  async deleteMessages(clientMsgIds: string[]): Promise<void> {
+    if (clientMsgIds.length === 0) return;
+    if (isTauriRuntime()) {
+      return invoke('delete_messages', { clientMsgIds });
+    }
     const store = readBrowserStore();
-    const removed = store.messages.find((m) => m.clientMsgId === clientMsgId);
-    store.messages = store.messages.filter((m) => m.clientMsgId !== clientMsgId);
-    if (removed && store.conversations[removed.convId]) {
+    const idSet = new Set(clientMsgIds);
+    const affectedConvIds = new Set<string>();
+    for (const m of store.messages) {
+      if (idSet.has(m.clientMsgId)) affectedConvIds.add(m.convId);
+    }
+    store.messages = store.messages.filter((m) => !idSet.has(m.clientMsgId));
+    for (const convId of affectedConvIds) {
+      if (!store.conversations[convId]) continue;
       const remaining = store.messages
-        .filter((m) => m.convId === removed.convId)
+        .filter((m) => m.convId === convId)
         .sort((a, b) => a.createdAt - b.createdAt);
       const last = remaining[remaining.length - 1];
-      store.conversations[removed.convId].lastMsgPreview = last
+      store.conversations[convId].lastMsgPreview = last
         ? last.msgType === 'image'
           ? '[图片]'
           : last.msgType === 'voice'
@@ -321,9 +383,53 @@ export const localDb = {
           ? `[文件] ${last.content}`
           : last.content
         : '';
-      store.conversations[removed.convId].lastMsgTime = last ? last.createdAt : 0;
+      store.conversations[convId].lastMsgTime = last ? last.createdAt : 0;
     }
     writeBrowserStore(store);
+  },
+
+  async recallMessage(
+    clientMsgId: string,
+    serverMsgId: string | null | undefined,
+    noticeText: string,
+  ): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('recall_message', {
+        clientMsgId,
+        serverMsgId: serverMsgId ?? null,
+        noticeText,
+      });
+    }
+    const store = readBrowserStore();
+    const target = store.messages.find(
+      (m) => m.clientMsgId === clientMsgId || (serverMsgId && m.serverMsgId === serverMsgId),
+    );
+    if (!target) return false;
+    target.msgType = 'system';
+    target.content = noticeText;
+    target.mediaId = null;
+    target.mediaMetaJson = null;
+    target.status = 'sent';
+
+    const conv = store.conversations[target.convId];
+    if (conv) {
+      const remaining = store.messages
+        .filter((m) => m.convId === target.convId)
+        .sort((a, b) => a.createdAt - b.createdAt);
+      const last = remaining[remaining.length - 1];
+      conv.lastMsgPreview = last
+        ? last.msgType === 'image'
+          ? '[图片]'
+          : last.msgType === 'voice'
+          ? '[语音]'
+          : last.msgType === 'file'
+          ? `[文件] ${last.content}`
+          : last.content
+        : '';
+      conv.lastMsgTime = last ? last.createdAt : 0;
+    }
+    writeBrowserStore(store);
+    return true;
   },
 
   async replaceContacts(contacts: LocalContact[]): Promise<void> {

@@ -4,11 +4,15 @@ export type MessageType = 'text' | 'image' | 'voice' | 'file' | 'system';
 
 export type MessageStatus = 'sending' | 'sent' | 'read' | 'failed';
 
+export const MESSAGE_RECALL_WINDOW_MS = 2 * 60 * 1000;
+
 export type SyncEventType =
   | 'chat_message'
+  | 'message_recalled'
   | 'read_receipt'
   | 'friend_request'
   | 'friend_accepted'
+  | 'friend_removed'
   | 'group_updated'
   | 'moment_updated';
 
@@ -17,6 +21,7 @@ export interface UserProfile {
   username: string;
   wechatId: string;
   nickname: string;
+  remark?: string | null;
   avatarColor: string;
   avatarMediaId?: string | null;
   handleUpdatedAt?: number | null;
@@ -84,6 +89,25 @@ export interface ReadReceiptPayload {
   upToTs: number;
 }
 
+export interface RecallMessageInput {
+  clientMsgId: string;
+  serverMsgId?: string | null;
+  convId: string;
+  convType: ConversationType;
+  targetId: string;
+}
+
+export interface MessageRecalledPayload {
+  convId: string;
+  convType: ConversationType;
+  targetId: string;
+  clientMsgId: string;
+  serverMsgId?: string | null;
+  senderId: string;
+  senderNickname: string;
+  recalledAt: number;
+}
+
 export interface FriendRequestEventPayload {
   request: FriendRequest;
 }
@@ -91,6 +115,10 @@ export interface FriendRequestEventPayload {
 export interface FriendAcceptedEventPayload {
   friend: UserProfile;
   requestId: string;
+}
+
+export interface FriendRemovedEventPayload {
+  friendId: string;
 }
 
 export interface GroupUpdatedEventPayload {
@@ -139,9 +167,11 @@ export interface SyncEvent {
   createdAt: number;
   payload:
     | ChatMessagePayload
+    | MessageRecalledPayload
     | ReadReceiptPayload
     | FriendRequestEventPayload
     | FriendAcceptedEventPayload
+    | FriendRemovedEventPayload
     | GroupUpdatedEventPayload
     | MomentUpdatedEventPayload;
 }
@@ -210,7 +240,9 @@ export type WsClientEvent =
   | { type: 'auth'; token: string }
   | { type: 'ping'; ts: number }
   | { type: 'send_message'; data: SendMessageInput }
+  | { type: 'recall_message'; data: RecallMessageInput }
   | { type: 'mark_read'; data: { convId: string; peerId: string; upToTs: number } }
+  | { type: 'typing'; data: { convId: string; targetId: string; isTyping: boolean } }
   | { type: 'call_signal'; data: CallSignalInput };
 
 export type WsServerEvent =
@@ -218,6 +250,9 @@ export type WsServerEvent =
   | { type: 'auth_error'; message: string }
   | { type: 'pong'; ts: number }
   | { type: 'sync_notify'; latestSeq: number }
+  | { type: 'presence_snapshot'; data: { onlineUserIds: string[] } }
+  | { type: 'presence_update'; data: { userId: string; online: boolean } }
+  | { type: 'typing'; data: { convId: string; fromUserId: string; isTyping: boolean } }
   | {
       type: 'message_ack';
       data: {
@@ -226,6 +261,15 @@ export type WsServerEvent =
         convId: string;
         createdAt: number;
         status: 'sent';
+      };
+    }
+  | {
+      type: 'recall_ack';
+      data: {
+        clientMsgId: string;
+        serverMsgId?: string | null;
+        convId: string;
+        recalledAt: number;
       };
     }
   | { type: 'call_signal'; data: CallSignalPayload }
@@ -250,4 +294,14 @@ export function makeDirectConvId(userA: string, userB: string): string {
 
 export function makeGroupConvId(groupId: string): string {
   return `grp:${groupId}`;
+}
+
+export const FILE_HELPER_TITLE = '文件传输助手';
+
+export function makeFileHelperConvId(userId: string): string {
+  return makeDirectConvId(userId, userId);
+}
+
+export function isFileHelperConv(convId: string, userId: string): boolean {
+  return convId === makeFileHelperConvId(userId);
 }

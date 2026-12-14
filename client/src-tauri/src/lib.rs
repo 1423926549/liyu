@@ -558,8 +558,58 @@ fn clear_unread(state: State<'_, LocalDbManager>, conv_id: String) -> Result<(),
 }
 
 #[tauri::command]
+fn set_conversation_pinned(
+    state: State<'_, LocalDbManager>,
+    conv_id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    state.set_conversation_pinned(&conv_id, pinned)
+}
+
+#[tauri::command]
+fn set_conversation_muted(
+    state: State<'_, LocalDbManager>,
+    conv_id: String,
+    muted: bool,
+) -> Result<(), String> {
+    state.set_conversation_muted(&conv_id, muted)
+}
+
+#[tauri::command]
+fn set_conversation_mention(
+    state: State<'_, LocalDbManager>,
+    conv_id: String,
+    has_mention: bool,
+) -> Result<(), String> {
+    state.set_conversation_mention(&conv_id, has_mention)
+}
+
+#[tauri::command]
+fn delete_conversation(state: State<'_, LocalDbManager>, conv_id: String) -> Result<(), String> {
+    state.delete_conversation(&conv_id)
+}
+
+#[tauri::command]
 fn delete_message(state: State<'_, LocalDbManager>, client_msg_id: String) -> Result<(), String> {
     state.delete_message(&client_msg_id)
+}
+
+#[tauri::command]
+fn delete_messages(
+    state: State<'_, LocalDbManager>,
+    client_msg_ids: Vec<String>,
+) -> Result<(), String> {
+    state.delete_messages(&client_msg_ids)
+}
+
+#[tauri::command]
+fn recall_message(
+    state: State<'_, LocalDbManager>,
+    client_msg_id: String,
+    server_msg_id: Option<String>,
+    notice_text: String,
+) -> Result<bool, String> {
+    state.recall_message(&client_msg_id, server_msg_id.as_deref(), &notice_text)
 }
 
 #[tauri::command]
@@ -801,7 +851,13 @@ pub fn run() {
             upsert_conversation,
             list_conversations,
             clear_unread,
+            set_conversation_pinned,
+            set_conversation_muted,
+            set_conversation_mention,
+            delete_conversation,
             delete_message,
+            delete_messages,
+            recall_message,
             insert_or_update_message,
             get_messages,
             update_message_ack,

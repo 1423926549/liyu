@@ -1,9 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { MessageSquarePlus, Plus, Search, UserPlus, X } from 'lucide-react';
+import {
+  Bell,
+  BellOff,
+  CheckCheck,
+  MessageSquarePlus,
+  Pin,
+  PinOff,
+  Plus,
+  Search,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import { isFileHelperConv } from '../../../shared/protocol.ts';
 import { formatMessagePreview } from '../data/stickers.ts';
-import { localDb, type SearchMessageHit } from '../services/localDb.ts';
-import { useApp } from '../stores/AppContext.tsx';
-import { Avatar, GroupAvatar } from './Avatar.tsx';
+import { localDb, type LocalConversation, type SearchMessageHit } from '../services/localDb.ts';
+import { getFriendDisplayName, useApp } from '../stores/AppContext.tsx';
+import { Avatar, FileHelperAvatar, GroupAvatar } from './Avatar.tsx';
 
 interface ConversationListProps {
   onOpenAddFriend: () => void;
@@ -29,17 +42,41 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   onOpenCreateGroup,
 }) => {
   const {
+    currentUser,
     conversations,
     activeConvId,
     selectConversation,
     friends,
     groups,
     openDirectChat,
+    onlineUserIds,
+    typingConvIds,
+    togglePinConversation,
+    toggleMuteConversation,
+    markConversationRead,
+    deleteConversation,
   } = useApp();
 
   const [query, setQuery] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
   const [msgHits, setMsgHits] = useState<SearchMessageHit[]>([]);
+  const [convMenu, setConvMenu] = useState<{
+    x: number;
+    y: number;
+    conv: LocalConversation;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!convMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setConvMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [convMenu]);
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -77,6 +114,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
     if (!q) return [];
     return friends.filter(
       (f) =>
+        getFriendDisplayName(f).toLowerCase().includes(q) ||
         f.nickname.toLowerCase().includes(q) ||
         f.username.toLowerCase().includes(q) ||
         f.wechatId.toLowerCase().includes(q),
@@ -148,7 +186,12 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       </div>
 
       {/* Conversation list / search results */}
-      <div className="flex-1 overflow-y-auto px-2.5 py-2.5 space-y-1">
+      <div
+        className="flex-1 overflow-y-auto px-2.5 py-2.5 space-y-1"
+        onScroll={() => {
+          if (convMenu) setConvMenu(null);
+        }}
+      >
         {query.trim() ? (
           <div className="space-y-2.5">
             {filteredConvs.length > 0 && (
@@ -156,40 +199,49 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                 <div className="px-2 py-1 text-[11px] font-medium text-[var(--wf-text-muted)]">
                   会话
                 </div>
-                {filteredConvs.map((conv) => (
-                  <button
-                    key={conv.convId}
-                    type="button"
-                    onClick={() => selectConversation(conv.convId)}
-                    className={`w-full px-2.5 py-2.5 rounded-2xl flex items-center gap-2.5 text-left transition-all cursor-pointer ${
-                      activeConvId === conv.convId
-                        ? 'bg-[var(--wf-card-active)] shadow-[0_2px_10px_rgba(15,23,42,0.04)]'
-                        : 'hover:bg-white/65'
-                    }`}
-                  >
-                    {conv.convType === 'group' ? (
-                      <GroupAvatar
-                        members={groupMap.get(conv.targetId)?.members ?? []}
-                        size="sm"
-                      />
-                    ) : (
-                      <Avatar
-                        name={conv.title}
-                        color={conv.avatarColor}
-                        avatarMediaId={friendAvatarMap.get(conv.targetId)}
-                        size="sm"
-                      />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[13px] text-[var(--wf-text)] truncate font-semibold">
-                        {conv.title}
+                {filteredConvs.map((conv) => {
+                  const isHelper = Boolean(
+                    currentUser && isFileHelperConv(conv.convId, currentUser.id),
+                  );
+                  return (
+                    <button
+                      key={conv.convId}
+                      type="button"
+                      onClick={() => selectConversation(conv.convId)}
+                      className={`w-full px-2.5 py-2.5 rounded-2xl flex items-center gap-2.5 text-left transition-all cursor-pointer ${
+                        activeConvId === conv.convId
+                          ? 'bg-[var(--wf-card-active)] shadow-[0_2px_10px_rgba(15,23,42,0.04)]'
+                          : 'hover:bg-white/65'
+                      }`}
+                    >
+                      {conv.convType === 'group' ? (
+                        <GroupAvatar
+                          members={groupMap.get(conv.targetId)?.members ?? []}
+                          size="sm"
+                        />
+                      ) : isHelper ? (
+                        <FileHelperAvatar size="sm" />
+                      ) : (
+                        <Avatar
+                          name={conv.title}
+                          color={conv.avatarColor}
+                          avatarMediaId={friendAvatarMap.get(conv.targetId)}
+                          size="sm"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] text-[var(--wf-text)] truncate font-semibold">
+                          {conv.title}
+                        </div>
+                        <div className="text-[11px] text-[var(--wf-text-muted)] truncate mt-0.5">
+                          {conv.lastMsgPreview
+                            ? formatMessagePreview(conv.lastMsgPreview)
+                            : '暂无消息'}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[var(--wf-text-muted)] truncate mt-0.5">
-                        {conv.lastMsgPreview || '暂无消息'}
-                      </div>
-                    </div>
-                  </button>
-                ))}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -198,29 +250,32 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                 <div className="px-2 py-1 text-[11px] font-medium text-[var(--wf-text-muted)]">
                   联系人
                 </div>
-                {matchedFriends.map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => openDirectChat(f)}
-                    className="w-full px-2.5 py-2 rounded-2xl flex items-center gap-2.5 hover:bg-white/65 text-left cursor-pointer"
-                  >
-                    <Avatar
-                      name={f.nickname}
-                      color={f.avatarColor}
-                      avatarMediaId={f.avatarMediaId}
-                      size="sm"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[13px] font-medium text-[var(--wf-text)] truncate">
-                        {f.nickname}
+                {matchedFriends.map((f) => {
+                  const displayName = getFriendDisplayName(f);
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => openDirectChat(f)}
+                      className="w-full px-2.5 py-2 rounded-2xl flex items-center gap-2.5 hover:bg-white/65 text-left cursor-pointer"
+                    >
+                      <Avatar
+                        name={displayName}
+                        color={f.avatarColor}
+                        avatarMediaId={f.avatarMediaId}
+                        size="sm"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-medium text-[var(--wf-text)] truncate">
+                          {displayName}
+                        </div>
+                        <div className="text-[11px] text-[var(--wf-text-muted)] truncate">
+                          {f.remark?.trim() ? `昵称：${f.nickname}` : f.wechatId}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[var(--wf-text-muted)] truncate">
-                        {f.wechatId}
-                      </div>
-                    </div>
-                  </button>
-                ))}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -268,20 +323,36 @@ export const ConversationList: React.FC<ConversationListProps> = ({
           conversations.map((conv) => {
             const isActive = activeConvId === conv.convId;
             const grp = conv.convType === 'group' ? groupMap.get(conv.targetId) : undefined;
+            const isHelper = Boolean(
+              currentUser && isFileHelperConv(conv.convId, currentUser.id),
+            );
+            const isPeerOnline =
+              conv.convType === 'direct' && !isHelper && onlineUserIds.has(conv.targetId);
+            const isPeerTyping = typingConvIds.has(conv.convId);
+
             return (
               <button
                 key={conv.convId}
                 type="button"
                 onClick={() => selectConversation(conv.convId)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setConvMenu({ x: e.clientX, y: e.clientY, conv });
+                }}
                 className={`w-full px-3 py-2.5 rounded-2xl flex items-center gap-3 text-left transition-all cursor-pointer ${
                   isActive
                     ? 'bg-[var(--wf-card-active)] shadow-[0_2px_10px_rgba(15,23,42,0.04)]'
+                    : conv.pinned
+                    ? 'bg-white/45 hover:bg-white/75'
                     : 'hover:bg-white/65'
                 }`}
               >
                 <div className="relative shrink-0">
                   {conv.convType === 'group' ? (
                     <GroupAvatar members={grp?.members ?? []} />
+                  ) : isHelper ? (
+                    <FileHelperAvatar />
                   ) : (
                     <Avatar
                       name={conv.title}
@@ -289,26 +360,62 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                       avatarMediaId={friendAvatarMap.get(conv.targetId)}
                     />
                   )}
+                  {isPeerOnline && (
+                    <span
+                      title="在线"
+                      className="absolute -right-0.5 -bottom-0.5 w-2.5 h-2.5 rounded-full bg-[#22C55E] ring-2 ring-white"
+                    />
+                  )}
                 </div>
 
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-1.5">
-                    <span className="text-[13px] font-semibold text-[var(--wf-text)] truncate">
-                      {conv.title}
-                    </span>
+                    <div className="flex items-center gap-1 min-w-0">
+                      <span className="text-[13px] font-semibold text-[var(--wf-text)] truncate">
+                        {conv.title}
+                      </span>
+                      {conv.pinned && (
+                        <Pin className="w-3 h-3 text-[var(--wf-accent)] shrink-0" />
+                      )}
+                    </div>
                     <span className="text-[10px] text-[var(--wf-text-faint)] shrink-0">
                       {formatConvTime(conv.lastMsgTime)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
                     <span className="text-[12px] text-[var(--wf-text-muted)] truncate">
-                      {conv.lastMsgPreview ? formatMessagePreview(conv.lastMsgPreview) : '点击开始聊天'}
+                      {isPeerTyping ? (
+                        <span className="text-[var(--wf-accent)] font-medium">
+                          对方正在输入...
+                        </span>
+                      ) : (
+                        <>
+                          {conv.hasMention && (
+                            <span className="text-[#EF4444] font-semibold mr-1">
+                              [有人@我]
+                            </span>
+                          )}
+                          {conv.lastMsgPreview
+                            ? formatMessagePreview(conv.lastMsgPreview)
+                            : isHelper
+                            ? '可发文字、图片或文件给自己'
+                            : '点击开始聊天'}
+                        </>
+                      )}
                     </span>
-                    {conv.unreadCount > 0 && (
-                      <span className="min-w-[17px] h-[17px] px-1 rounded-full bg-[var(--wf-dot)] text-white text-[10px] font-semibold flex items-center justify-center shrink-0">
-                        {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {conv.muted && (
+                        <BellOff className="w-3 h-3 text-[var(--wf-text-faint)]" />
+                      )}
+                      {conv.unreadCount > 0 &&
+                        (conv.muted ? (
+                          <span className="w-2 h-2 rounded-full bg-[var(--wf-dot)] opacity-75" />
+                        ) : (
+                          <span className="min-w-[17px] h-[17px] px-1 rounded-full bg-[var(--wf-dot)] text-white text-[10px] font-semibold flex items-center justify-center">
+                            {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
+                          </span>
+                        ))}
+                    </div>
                   </div>
                 </div>
               </button>
@@ -316,6 +423,93 @@ export const ConversationList: React.FC<ConversationListProps> = ({
           })
         )}
       </div>
+
+      {convMenu && (
+        <>
+          <div
+            className="fixed inset-0 z-40"
+            onClick={() => setConvMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setConvMenu(null);
+            }}
+          />
+          <div
+            className="fixed z-50 w-40 bg-white border border-[var(--wf-border)] rounded-xl shadow-[0_12px_32px_rgba(15,23,42,0.14)] py-1.5 text-xs select-none"
+            style={{
+              left: Math.max(8, Math.min(convMenu.x, window.innerWidth - 172)),
+              top: Math.max(8, Math.min(convMenu.y, window.innerHeight - 190)),
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const target = convMenu.conv;
+                setConvMenu(null);
+                void togglePinConversation(target.convId, !target.pinned);
+              }}
+              className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+            >
+              {convMenu.conv.pinned ? (
+                <PinOff className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              ) : (
+                <Pin className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              )}
+              <span>{convMenu.conv.pinned ? '取消置顶' : '置顶聊天'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const target = convMenu.conv;
+                setConvMenu(null);
+                void toggleMuteConversation(target.convId, !target.muted);
+              }}
+              className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+            >
+              {convMenu.conv.muted ? (
+                <Bell className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+              )}
+              <span>{convMenu.conv.muted ? '开启消息提醒' : '消息免打扰'}</span>
+            </button>
+
+            {convMenu.conv.unreadCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = convMenu.conv;
+                  setConvMenu(null);
+                  void markConversationRead(target.convId);
+                }}
+                className="w-full px-3 py-1.5 hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] flex items-center gap-2 text-left cursor-pointer"
+              >
+                <CheckCheck className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+                <span>标为已读</span>
+              </button>
+            )}
+
+            {(!currentUser || !isFileHelperConv(convMenu.conv.convId, currentUser.id)) && (
+              <>
+                <div className="my-1 border-t border-[var(--wf-border)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = convMenu.conv;
+                    setConvMenu(null);
+                    void deleteConversation(target.convId);
+                  }}
+                  className="w-full px-3 py-1.5 hover:bg-[#FEF2F2] text-[#DC2626] flex items-center gap-2 text-left cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>删除聊天</span>
+                </button>
+              </>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 };

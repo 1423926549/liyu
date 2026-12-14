@@ -121,6 +121,25 @@ export const api = {
     return request('/api/friends', { token });
   },
 
+  updateFriendRemark(
+    token: string,
+    friendId: string,
+    remark: string,
+  ): Promise<{ ok: boolean; friendId: string; remark: string }> {
+    return request(`/api/friends/${encodeURIComponent(friendId)}/remark`, {
+      method: 'PATCH',
+      token,
+      body: { remark },
+    });
+  },
+
+  deleteFriend(token: string, friendId: string): Promise<{ ok: boolean; friendId: string }> {
+    return request(`/api/friends/${encodeURIComponent(friendId)}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
+
   listFriendRequests(token: string): Promise<{ requests: FriendRequest[] }> {
     return request('/api/friends/requests', { token });
   },

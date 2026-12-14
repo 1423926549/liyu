@@ -16,6 +16,10 @@ pub struct LocalConversation {
     pub last_msg_time: i64,
     pub unread_count: i64,
     pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub has_mention: bool,
     pub updated_at: i64,
 }
 
@@ -45,6 +49,8 @@ pub struct LocalContact {
     pub username: String,
     pub wechat_id: String,
     pub nickname: String,
+    #[serde(default)]
+    pub remark: Option<String>,
     pub avatar_color: String,
     pub avatar_media_id: Option<String>,
     pub signature: String,
@@ -123,6 +129,8 @@ fn format_db_preview(msg_type: &str, content: &str) -> String {
             };
             if body.starts_with("[liyu_sticker:") && body.ends_with(']') {
                 "[表情包]".to_string()
+            } else if body.starts_with("[liyu_forward:") && body.ends_with(']') {
+                "[聊天记录]".to_string()
             } else {
                 body.to_string()
             }
@@ -217,8 +225,8 @@ impl LocalDbManager {
                 .execute(
                     "INSERT INTO conversations (
                         conv_id, conv_type, target_id, title, avatar_color,
-                        last_msg_preview, last_msg_time, unread_count, pinned, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        last_msg_preview, last_msg_time, unread_count, pinned, muted, has_mention, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                     ON CONFLICT(conv_id) DO UPDATE SET
                         title = excluded.title,
                         avatar_color = excluded.avatar_color,
@@ -228,7 +236,6 @@ impl LocalDbManager {
                             ELSE conversations.last_msg_preview
                         END,
                         last_msg_time = MAX(conversations.last_msg_time, excluded.last_msg_time),
-                        pinned = excluded.pinned,
                         updated_at = MAX(conversations.updated_at, excluded.updated_at)",
                     params![
                         conv.conv_id,
@@ -240,6 +247,8 @@ impl LocalDbManager {
                         conv.last_msg_time,
                         conv.unread_count,
                         if conv.pinned { 1 } else { 0 },
+                        if conv.muted { 1 } else { 0 },
+                        if conv.has_mention { 1 } else { 0 },
                         conv.updated_at
                     ],
                 )
@@ -254,7 +263,7 @@ impl LocalDbManager {
                 .conn
                 .prepare(
                     "SELECT conv_id, conv_type, target_id, title, avatar_color,
-                            last_msg_preview, last_msg_time, unread_count, pinned, updated_at
+                            last_msg_preview, last_msg_time, unread_count, pinned, muted, has_mention, updated_at
                      FROM conversations
                      ORDER BY pinned DESC, last_msg_time DESC, updated_at DESC",
                 )
@@ -272,7 +281,9 @@ impl LocalDbManager {
                         last_msg_time: row.get(6)?,
                         unread_count: row.get(7)?,
                         pinned: row.get::<_, i64>(8)? != 0,
-                        updated_at: row.get(9)?,
+                        muted: row.get::<_, i64>(9)? != 0,
+                        has_mention: row.get::<_, i64>(10)? != 0,
+                        updated_at: row.get(11)?,
                     })
                 })
                 .map_err(|e| e.to_string())?;
@@ -289,10 +300,58 @@ impl LocalDbManager {
         self.with_db(|udb| {
             udb.conn
                 .execute(
-                    "UPDATE conversations SET unread_count = 0 WHERE conv_id = ?1",
+                    "UPDATE conversations SET unread_count = 0, has_mention = 0 WHERE conv_id = ?1",
                     params![conv_id],
                 )
                 .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn set_conversation_pinned(&self, conv_id: &str, pinned: bool) -> Result<(), String> {
+        self.with_db(|udb| {
+            udb.conn
+                .execute(
+                    "UPDATE conversations SET pinned = ?2 WHERE conv_id = ?1",
+                    params![conv_id, if pinned { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn set_conversation_muted(&self, conv_id: &str, muted: bool) -> Result<(), String> {
+        self.with_db(|udb| {
+            udb.conn
+                .execute(
+                    "UPDATE conversations SET muted = ?2 WHERE conv_id = ?1",
+                    params![conv_id, if muted { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn set_conversation_mention(&self, conv_id: &str, has_mention: bool) -> Result<(), String> {
+        self.with_db(|udb| {
+            udb.conn
+                .execute(
+                    "UPDATE conversations SET has_mention = ?2 WHERE conv_id = ?1",
+                    params![conv_id, if has_mention { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_conversation(&self, conv_id: &str) -> Result<(), String> {
+        self.with_db(|udb| {
+            let tx = udb.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM conversations WHERE conv_id = ?1", params![conv_id])
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
             Ok(())
         })
     }
@@ -543,36 +602,83 @@ impl LocalDbManager {
                 .map_err(|e| e.to_string())?;
 
             if let Some(cid) = conv_id {
-                let latest: Option<(String, String, i64)> = udb
-                    .conn
-                    .query_row(
-                        "SELECT msg_type, content, created_at
-                         FROM messages
-                         WHERE conv_id = ?1
-                         ORDER BY created_at DESC, local_id DESC
-                         LIMIT 1",
-                        params![&cid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-
-                let (preview, ts) = match latest {
-                    Some((mt, content, t)) => (format_db_preview(&mt, &content), t),
-                    None => (String::new(), 0),
-                };
-
-                udb.conn
-                    .execute(
-                        "UPDATE conversations
-                         SET last_msg_preview = ?2, last_msg_time = ?3
-                         WHERE conv_id = ?1",
-                        params![cid, preview, ts],
-                    )
-                    .map_err(|e| e.to_string())?;
+                refresh_conversation_preview(&udb.conn, &cid)?;
             }
 
             Ok(())
+        })
+    }
+
+    pub fn delete_messages(&self, client_msg_ids: &[String]) -> Result<(), String> {
+        if client_msg_ids.is_empty() {
+            return Ok(());
+        }
+        self.with_db(|udb| {
+            let mut touched_convs = std::collections::HashSet::new();
+            let tx = udb.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            for cid in client_msg_ids {
+                let conv_id: Option<String> = tx
+                    .query_row(
+                        "SELECT conv_id FROM messages WHERE client_msg_id = ?1 LIMIT 1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if let Some(cv) = conv_id {
+                    touched_convs.insert(cv);
+                }
+                tx.execute("DELETE FROM messages WHERE client_msg_id = ?1", params![cid])
+                    .map_err(|e| e.to_string())?;
+            }
+            for cv in touched_convs {
+                refresh_conversation_preview(&tx, &cv)?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn recall_message(
+        &self,
+        client_msg_id: &str,
+        server_msg_id: Option<&str>,
+        notice_text: &str,
+    ) -> Result<bool, String> {
+        self.with_db(|udb| {
+            let found: Option<(i64, String)> = udb
+                .conn
+                .query_row(
+                    "SELECT local_id, conv_id
+                     FROM messages
+                     WHERE client_msg_id = ?1
+                        OR (?2 IS NOT NULL AND server_msg_id = ?2)
+                     LIMIT 1",
+                    params![client_msg_id, server_msg_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+            let Some((local_id, conv_id)) = found else {
+                return Ok(false);
+            };
+
+            udb.conn
+                .execute(
+                    "UPDATE messages
+                     SET msg_type = 'system',
+                         content = ?2,
+                         media_id = NULL,
+                         media_meta_json = NULL,
+                         status = 'sent'
+                     WHERE local_id = ?1",
+                    params![local_id, notice_text],
+                )
+                .map_err(|e| e.to_string())?;
+
+            refresh_conversation_preview(&udb.conn, &conv_id)?;
+            Ok(true)
         })
     }
 
@@ -583,8 +689,8 @@ impl LocalDbManager {
             {
                 let mut stmt = tx
                     .prepare(
-                        "INSERT INTO contacts (user_id, username, wechat_id, nickname, avatar_color, avatar_media_id, signature, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        "INSERT INTO contacts (user_id, username, wechat_id, nickname, remark, avatar_color, avatar_media_id, signature, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     )
                     .map_err(|e| e.to_string())?;
                 for c in &contacts {
@@ -593,6 +699,7 @@ impl LocalDbManager {
                         c.username,
                         c.wechat_id,
                         c.nickname,
+                        c.remark,
                         c.avatar_color,
                         c.avatar_media_id,
                         c.signature,
@@ -611,7 +718,7 @@ impl LocalDbManager {
             let mut stmt = udb
                 .conn
                 .prepare(
-                    "SELECT user_id, username, wechat_id, nickname, avatar_color, avatar_media_id, signature, created_at
+                    "SELECT user_id, username, wechat_id, nickname, remark, avatar_color, avatar_media_id, signature, created_at
                      FROM contacts ORDER BY nickname ASC",
                 )
                 .map_err(|e| e.to_string())?;
@@ -623,10 +730,11 @@ impl LocalDbManager {
                         username: row.get(1)?,
                         wechat_id: row.get(2)?,
                         nickname: row.get(3)?,
-                        avatar_color: row.get(4)?,
-                        avatar_media_id: row.get(5)?,
-                        signature: row.get(6)?,
-                        created_at: row.get(7)?,
+                        remark: row.get(4)?,
+                        avatar_color: row.get(5)?,
+                        avatar_media_id: row.get(6)?,
+                        signature: row.get(7)?,
+                        created_at: row.get(8)?,
                     })
                 })
                 .map_err(|e| e.to_string())?;
@@ -774,6 +882,36 @@ impl LocalDbManager {
     }
 }
 
+fn refresh_conversation_preview(conn: &Connection, conv_id: &str) -> Result<(), String> {
+    let latest: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT msg_type, content, created_at
+             FROM messages
+             WHERE conv_id = ?1
+             ORDER BY created_at DESC, local_id DESC
+             LIMIT 1",
+            params![conv_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let (preview, ts) = match latest {
+        Some((mt, content, t)) => (format_db_preview(&mt, &content), t),
+        None => (String::new(), 0),
+    };
+
+    conn.execute(
+        "UPDATE conversations
+         SET last_msg_preview = ?2, last_msg_time = ?3
+         WHERE conv_id = ?1",
+        params![conv_id, preview, ts],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
@@ -795,6 +933,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             last_msg_time INTEGER NOT NULL DEFAULT 0,
             unread_count INTEGER NOT NULL DEFAULT 0,
             pinned INTEGER NOT NULL DEFAULT 0,
+            muted INTEGER NOT NULL DEFAULT 0,
+            has_mention INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL DEFAULT 0
         );
 
@@ -826,6 +966,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             username TEXT NOT NULL,
             wechat_id TEXT NOT NULL,
             nickname TEXT NOT NULL,
+            remark TEXT,
             avatar_color TEXT NOT NULL,
             avatar_media_id TEXT,
             signature TEXT NOT NULL DEFAULT '',
@@ -854,6 +995,33 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     if !cols.iter().any(|c| c == "avatar_media_id") {
         conn.execute("ALTER TABLE contacts ADD COLUMN avatar_media_id TEXT", [])
             .map_err(|e| e.to_string())?;
+    }
+    if !cols.iter().any(|c| c == "remark") {
+        conn.execute("ALTER TABLE contacts ADD COLUMN remark TEXT", [])
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut conv_stmt = conn
+        .prepare("PRAGMA table_info(conversations)")
+        .map_err(|e| e.to_string())?;
+    let conv_cols: Vec<String> = conv_stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !conv_cols.iter().any(|c| c == "muted") {
+        conn.execute(
+            "ALTER TABLE conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if !conv_cols.iter().any(|c| c == "has_mention") {
+        conn.execute(
+            "ALTER TABLE conversations ADD COLUMN has_mention INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     Ok(())
@@ -1117,6 +1285,63 @@ mod tests {
         assert_eq!(stats.message_count, 4);
         assert_eq!(stats.conversation_count, 1);
         assert_eq!(stats.sync_key, 42);
+
+        // Recall latest message and verify system notice & conversation preview update
+        let recalled = mgr
+            .recall_message("c_file", Some("s_file"), "你撤回了一条消息")
+            .unwrap();
+        assert!(recalled);
+        let msgs_after_recall = mgr.get_messages("dm:u_alice:u_bob", None, 50).unwrap();
+        let recalled_row = msgs_after_recall
+            .iter()
+            .find(|m| m.client_msg_id == "c_file")
+            .unwrap();
+        assert_eq!(recalled_row.msg_type, "system");
+        assert_eq!(recalled_row.content, "你撤回了一条消息");
+        assert!(recalled_row.media_id.is_none());
+        assert_eq!(
+            mgr.list_conversations().unwrap()[0].last_msg_preview,
+            "你撤回了一条消息"
+        );
+
+        // Pin, mute, mention & ensure upsert_conversation does not overwrite flags
+        mgr.set_conversation_pinned("dm:u_alice:u_bob", true).unwrap();
+        mgr.set_conversation_muted("dm:u_alice:u_bob", true).unwrap();
+        mgr.set_conversation_mention("dm:u_alice:u_bob", true).unwrap();
+        mgr.upsert_conversation(LocalConversation {
+            conv_id: "dm:u_alice:u_bob".into(),
+            conv_type: "direct".into(),
+            target_id: "u_bob".into(),
+            title: "Bob 备注".into(),
+            avatar_color: "#2782D7".into(),
+            last_msg_preview: "".into(),
+            last_msg_time: 0,
+            unread_count: 0,
+            pinned: false,
+            muted: false,
+            has_mention: false,
+            updated_at: 5000,
+        })
+        .unwrap();
+        let conv_after_upsert = &mgr.list_conversations().unwrap()[0];
+        assert!(conv_after_upsert.pinned);
+        assert!(conv_after_upsert.muted);
+        assert!(conv_after_upsert.has_mention);
+        assert_eq!(conv_after_upsert.title, "Bob 备注");
+
+        mgr.clear_unread("dm:u_alice:u_bob").unwrap();
+        assert!(!mgr.list_conversations().unwrap()[0].has_mention);
+
+        assert_eq!(
+            format_db_preview("text", "[liyu_forward:{\"title\":\"test\",\"items\":[]}]"),
+            "[聊天记录]"
+        );
+
+        mgr.delete_messages(&["c_1".into(), "c_2".into()]).unwrap();
+        assert_eq!(mgr.get_messages("dm:u_alice:u_bob", None, 50).unwrap().len(), 2);
+
+        mgr.delete_conversation("dm:u_alice:u_bob").unwrap();
+        assert_eq!(mgr.list_conversations().unwrap().len(), 0);
 
         mgr.close().unwrap();
         let _ = fs::remove_dir_all(&base_dir);

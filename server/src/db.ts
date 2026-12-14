@@ -160,5 +160,12 @@ export function createDatabase(paths: DbPaths = resolveDbPaths()): {
     db.exec(`ALTER TABLE users ADD COLUMN handle_updated_at INTEGER`);
   }
 
+  const friendshipCols = db
+    .prepare(`PRAGMA table_info(friendships)`)
+    .all() as Array<{ name: string }>;
+  if (!friendshipCols.some((c) => c.name === 'remark')) {
+    db.exec(`ALTER TABLE friendships ADD COLUMN remark TEXT NOT NULL DEFAULT ''`);
+  }
+
   return { db, paths };
 }
