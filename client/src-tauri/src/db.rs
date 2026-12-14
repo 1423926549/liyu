@@ -339,7 +339,13 @@ impl LocalDbManager {
                 "image" => "[图片]".to_string(),
                 "voice" => "[语音]".to_string(),
                 "file" => format!("[文件] {}", msg.content),
-                _ => msg.content.clone(),
+                _ => {
+                    if msg.content.starts_with("[liyu_sticker:") && msg.content.ends_with(']') {
+                        "[表情包]".to_string()
+                    } else {
+                        msg.content.clone()
+                    }
+                }
             };
             let title = conv_title.unwrap_or_else(|| msg.target_id.clone());
             let avatar_color = conv_avatar_color.unwrap_or_else(|| "#07C160".to_string());

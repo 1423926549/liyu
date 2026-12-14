@@ -14,7 +14,6 @@ import {
 } from 'lucide-react';
 import { isTauriRuntime, localDb } from '../services/localDb.ts';
 import {
-  ensureNotificationPermission,
   getNotificationPrefs,
   setNotificationPrefs,
   type NotificationPrefs,
@@ -54,7 +53,7 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
   const [fileStorageDir, setFileStorageDir] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [appVersion, setAppVersion] = useState('0.1.1');
+  const [appVersion, setAppVersion] = useState('0.1.2');
   const [updateState, setUpdateState] = useState<UpdateUiState>({ status: 'idle' });
   const [notifyPrefs, setNotifyPrefs] = useState<NotificationPrefs>(() => getNotificationPrefs());
 
@@ -100,13 +99,10 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
     }
   };
 
-  const handleToggleDesktopNotify = (nextVal: boolean) => {
-    const next = { ...notifyPrefs, desktopEnabled: nextVal };
+  const handleToggleTrayFlash = (nextVal: boolean) => {
+    const next = { ...notifyPrefs, trayFlashEnabled: nextVal };
     setNotifyPrefs(next);
     setNotificationPrefs(next);
-    if (nextVal) {
-      void ensureNotificationPermission();
-    }
   };
 
   const handleToggleSoundNotify = (nextVal: boolean) => {
@@ -290,15 +286,15 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
 
               <label className="flex items-center justify-between gap-3 cursor-pointer">
                 <div>
-                  <div className="text-xs text-[var(--wf-text)]">开启桌面消息提醒</div>
+                  <div className="text-xs text-[var(--wf-text)]">托盘与任务栏闪烁提醒</div>
                   <div className="text-[11px] text-[var(--wf-text-muted)]">
-                    最小化或后台运行时通过系统通知提醒新消息
+                    最小化或后台收到消息时像微信一样闪烁托盘图标与任务栏，不弹系统通知
                   </div>
                 </div>
                 <input
                   type="checkbox"
-                  checked={notifyPrefs.desktopEnabled}
-                  onChange={(e) => handleToggleDesktopNotify(e.target.checked)}
+                  checked={notifyPrefs.trayFlashEnabled}
+                  onChange={(e) => handleToggleTrayFlash(e.target.checked)}
                   className="w-4 h-4 accent-[var(--wf-accent)] cursor-pointer shrink-0"
                 />
               </label>

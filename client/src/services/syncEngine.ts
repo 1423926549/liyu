@@ -8,6 +8,7 @@ import type {
   UserProfile,
 } from '../../../shared/protocol.ts';
 import { makeGroupConvId } from '../../../shared/protocol.ts';
+import { formatMessagePreview } from '../data/stickers.ts';
 import { api } from './api.ts';
 import { localDb } from './localDb.ts';
 
@@ -40,7 +41,7 @@ function formatMessageNoticePreview(p: ChatMessagePayload): string {
   if (p.msgType === 'file') {
     return `[文件] ${p.mediaMeta?.fileName || '附件'}`;
   }
-  return p.content || '[新消息]';
+  return formatMessagePreview(p.content || '[新消息]');
 }
 
 class SyncEngine {

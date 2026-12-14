@@ -1,63 +1,41 @@
 import { invoke } from '@tauri-apps/api/core';
-import {
-  isPermissionGranted,
-  requestPermission,
-  sendNotification,
-} from '@tauri-apps/plugin-notification';
 import { isTauriRuntime } from './localDb.ts';
 
-const NOTIFY_DESKTOP_KEY = 'liyu_notify_desktop';
+const NOTIFY_TRAY_FLASH_KEY = 'liyu_notify_tray_flash';
 const NOTIFY_SOUND_KEY = 'liyu_notify_sound';
 
 export interface NotificationPrefs {
-  desktopEnabled: boolean;
+  trayFlashEnabled: boolean;
   soundEnabled: boolean;
+}
+
+export interface IncomingCallPopupPayload {
+  callId: string;
+  peerName: string;
+  callKind: 'audio' | 'video';
+  avatarColor: string;
+  avatarUrl?: string | null;
 }
 
 export function getNotificationPrefs(): NotificationPrefs {
   try {
-    const desktopRaw = localStorage.getItem(NOTIFY_DESKTOP_KEY);
+    const flashRaw = localStorage.getItem(NOTIFY_TRAY_FLASH_KEY);
     const soundRaw = localStorage.getItem(NOTIFY_SOUND_KEY);
     return {
-      desktopEnabled: desktopRaw === null ? true : desktopRaw === '1',
+      trayFlashEnabled: flashRaw === null ? true : flashRaw === '1',
       soundEnabled: soundRaw === null ? true : soundRaw === '1',
     };
   } catch {
-    return { desktopEnabled: true, soundEnabled: true };
+    return { trayFlashEnabled: true, soundEnabled: true };
   }
 }
 
 export function setNotificationPrefs(prefs: NotificationPrefs): void {
   try {
-    localStorage.setItem(NOTIFY_DESKTOP_KEY, prefs.desktopEnabled ? '1' : '0');
+    localStorage.setItem(NOTIFY_TRAY_FLASH_KEY, prefs.trayFlashEnabled ? '1' : '0');
     localStorage.setItem(NOTIFY_SOUND_KEY, prefs.soundEnabled ? '1' : '0');
   } catch {
     // ignore
-  }
-}
-
-export async function ensureNotificationPermission(): Promise<boolean> {
-  if (isTauriRuntime()) {
-    try {
-      let granted = await isPermissionGranted();
-      if (!granted) {
-        const perm = await requestPermission();
-        granted = perm === 'granted';
-      }
-      return granted;
-    } catch {
-      return false;
-    }
-  }
-
-  if (typeof Notification === 'undefined') return false;
-  if (Notification.permission === 'granted') return true;
-  if (Notification.permission === 'denied') return false;
-  try {
-    const perm = await Notification.requestPermission();
-    return perm === 'granted';
-  } catch {
-    return false;
   }
 }
 
@@ -72,28 +50,20 @@ export async function isAppWindowActive(): Promise<boolean> {
   return document.visibilityState === 'visible' && document.hasFocus();
 }
 
-export async function bringAppToFront(): Promise<void> {
+export function syncTrayUnreadState(totalUnread: number): void {
+  document.title = totalUnread > 0 ? `(${totalUnread}) 梨语` : '梨语';
   if (isTauriRuntime()) {
-    try {
-      await invoke('show_and_focus_window');
-    } catch {
-      // ignore
-    }
-    return;
-  }
-  try {
-    window.focus();
-  } catch {
-    // ignore
+    const tooltip = totalUnread > 0 ? `梨语 · ${totalUnread} 条未读消息` : '梨语';
+    void invoke('set_tray_unread_state', {
+      unreadCount: Math.max(0, totalUnread),
+      tooltip,
+    }).catch(() => {});
   }
 }
 
-export function syncTrayUnreadTooltip(totalUnread: number): void {
-  const title = totalUnread > 0 ? `(${totalUnread}) 梨语` : '梨语';
-  document.title = title;
+export function stopTrayAlert(): void {
   if (isTauriRuntime()) {
-    const tooltip = totalUnread > 0 ? `梨语 · ${totalUnread} 条未读消息` : '梨语';
-    void invoke('set_tray_tooltip', { tooltip }).catch(() => {});
+    void invoke('stop_tray_flash').catch(() => {});
   }
 }
 
@@ -135,46 +105,43 @@ export function playMessageSound(): void {
   }
 }
 
-export async function notifyIncoming(opts: {
-  title: string;
-  body: string;
-  force?: boolean;
+export async function notifyIncomingMessage(opts?: {
   isDifferentConv?: boolean;
+  critical?: boolean;
 }): Promise<void> {
   const prefs = getNotificationPrefs();
   const active = await isAppWindowActive();
 
-  if (!active || opts.force) {
-    if (prefs.desktopEnabled) {
-      const granted = await ensureNotificationPermission();
-      if (granted) {
-        if (isTauriRuntime()) {
-          try {
-            sendNotification({ title: opts.title, body: opts.body });
-          } catch {
-            // ignore
-          }
-        } else if (typeof Notification !== 'undefined') {
-          try {
-            const n = new Notification(opts.title, { body: opts.body });
-            n.onclick = () => {
-              window.focus();
-              n.close();
-            };
-          } catch {
-            // ignore
-          }
-        }
-      }
-    }
-    if (isTauriRuntime()) {
-      void invoke('request_window_attention', { critical: Boolean(opts.force) }).catch(() => {});
+  if (!active) {
+    if (prefs.trayFlashEnabled && isTauriRuntime()) {
+      void invoke('start_tray_flash').catch(() => {});
+      void invoke('request_window_attention', { critical: Boolean(opts?.critical) }).catch(
+        () => {},
+      );
     }
     playMessageSound();
     return;
   }
 
-  if (opts.isDifferentConv) {
+  if (opts?.isDifferentConv) {
     playMessageSound();
+  }
+}
+
+export async function showIncomingCallPopup(payload: IncomingCallPopupPayload): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('show_incoming_call_popup', { payload });
+  } catch {
+    // ignore
+  }
+}
+
+export async function hideIncomingCallPopup(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('hide_incoming_call_popup');
+  } catch {
+    // ignore
   }
 }

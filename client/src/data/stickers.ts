@@ -1,0 +1,154 @@
+export interface EmojiCategory {
+  id: string;
+  label: string;
+  icon: string;
+  emojis: string[];
+}
+
+export const EMOJI_CATEGORIES: EmojiCategory[] = [
+  {
+    id: 'smileys',
+    label: '常用表情',
+    icon: '😀',
+    emojis: [
+      '😀', '😃', '😄', '😁', '😆', '😅', '🤣', '😂',
+      '🙂', '😉', '😊', '😇', '🥰', '😍', '🤩', '😘',
+      '😋', '😛', '😜', '🤪', '😝', '🤑', '🤗', '🤭',
+      '🤫', '🤔', '🤐', '🤨', '😐', '😑', '😶', '😏',
+      '😒', '🙄', '😬', '😮‍💨', '😌', '😔', '😪', '🤤',
+      '😴', '😷', '🤒', '🤕', '🤢', '🥵', '🥶', '🥴',
+      '😵', '🤯', '🤠', '🥳', '😎', '🤓', '🧐', '😕',
+      '😟', '🙁', '😮', '😯', '😲', '😳', '🥺', '🥹',
+      '😦', '😨', '😰', '😥', '😢', '😭', '😱', '😤',
+      '😡', '😠', '🤬', '😈', '💀', '🤡', '👻', '🫠',
+    ],
+  },
+  {
+    id: 'gestures',
+    label: '手势互动',
+    icon: '👍',
+    emojis: [
+      '👍', '👎', '👌', '🤌', '🤏', '✌️', '🤞', '🤟',
+      '🤘', '🤙', '👈', '👉', '👆', '👇', '☝️', '👋',
+      '🤚', '🖐️', '✋', '🖖', '👏', '🙌', '🫶', '👐',
+      '🤲', '🤝', '🙏', '✍️', '💪', '🫡', '🫂', '👀',
+    ],
+  },
+  {
+    id: 'hearts',
+    label: '心情氛围',
+    icon: '❤️',
+    emojis: [
+      '❤️', '🧡', '💛', '💚', '🩵', '💙', '💜', '🩷',
+      '🤍', '🖤', '💔', '❤️‍🔥', '💕', '💞', '💓', '💗',
+      '💖', '💘', '💝', '✨', '🌟', '💫', '⭐', '🔥',
+      '💯', '💢', '💥', '💦', '💤', '🎉', '🎊', '🎈',
+    ],
+  },
+  {
+    id: 'life',
+    label: '生活日常',
+    icon: '🍐',
+    emojis: [
+      '🍐', '🍎', '🍊', '🍋', '🍉', '🍓', '🍑', '🍒',
+      '☕', '🧋', '🍵', '🍺', '🍻', '🥂', '🍰', '🧁',
+      '🍜', '🍣', '🍕', '🍔', '🍟', '🍿', '🌞', '🌙',
+      '☁️', '🌈', '🌊', '🍀', '🌸', '🐱', '🐶', '🐼',
+      '🚀', '💡', '📌', '✅', '⚡', '💬', '🎧', '🎮',
+    ],
+  },
+];
+
+export type StickerExpression =
+  | 'hi'
+  | 'ok'
+  | 'haha'
+  | 'love'
+  | 'like'
+  | 'cheer'
+  | 'fish'
+  | 'coffee'
+  | 'cry'
+  | 'shock'
+  | 'think'
+  | 'thanks'
+  | 'hug'
+  | 'sleep'
+  | 'cheers'
+  | 'cool';
+
+export interface BuiltinSticker {
+  id: string;
+  label: string;
+  caption: string;
+  bg: string;
+  accent: string;
+  expression: StickerExpression;
+}
+
+export const BUILTIN_STICKERS: BuiltinSticker[] = [
+  { id: 'liyu_hi', label: '在吗', caption: 'Hi~ 在吗', bg: '#EBF5FF', accent: '#3B82F6', expression: 'hi' },
+  { id: 'liyu_ok', label: '收到', caption: '收到 OK!', bg: '#ECFDF5', accent: '#10B981', expression: 'ok' },
+  { id: 'liyu_haha', label: '哈哈大笑', caption: '哈哈哈哈', bg: '#FEF9C3', accent: '#EAB308', expression: 'haha' },
+  { id: 'liyu_love', label: '贴贴比心', caption: '爱你哟', bg: '#FDF2F8', accent: '#EC4899', expression: 'love' },
+  { id: 'liyu_like', label: '太赞了', caption: '点赞！', bg: '#EFF6FF', accent: '#2563EB', expression: 'like' },
+  { id: 'liyu_cheer', label: '冲鸭', caption: '加油冲！', bg: '#FFF7ED', accent: '#F97316', expression: 'cheer' },
+  { id: 'liyu_fish', label: '摸鱼中', caption: '偷偷摸鱼', bg: '#F0F9FF', accent: '#0EA5E9', expression: 'fish' },
+  { id: 'liyu_coffee', label: '喝杯咖啡', caption: '续命咖啡', bg: '#F5F3FF', accent: '#8B5CF6', expression: 'coffee' },
+  { id: 'liyu_cry', label: '委屈哭哭', caption: '呜呜呜', bg: '#F1F5F9', accent: '#64748B', expression: 'cry' },
+  { id: 'liyu_shock', label: '震惊', caption: '啊这?!', bg: '#FEF2F2', accent: '#EF4444', expression: 'shock' },
+  { id: 'liyu_think', label: '思考中', caption: '让我想想', bg: '#F0FDF4', accent: '#16A34A', expression: 'think' },
+  { id: 'liyu_thanks', label: '谢谢老板', caption: '谢谢啦~', bg: '#FFFBEB', accent: '#D97706', expression: 'thanks' },
+  { id: 'liyu_hug', label: '抱抱', caption: '抱抱你', bg: '#FFF1F2', accent: '#F43F5E', expression: 'hug' },
+  { id: 'liyu_sleep', label: '晚安睡了', caption: '先睡啦 Zz', bg: '#EEF2FF', accent: '#6366F1', expression: 'sleep' },
+  { id: 'liyu_cheers', label: '干杯', caption: '干杯！', bg: '#FEFCE8', accent: '#CA8A04', expression: 'cheers' },
+  { id: 'liyu_cool', label: '稳得很', caption: '稳！', bg: '#ECFEFF', accent: '#06B6D4', expression: 'cool' },
+];
+
+const BUILTIN_STICKER_MAP = new Map(BUILTIN_STICKERS.map((s) => [s.id, s]));
+
+export function encodeStickerMessage(id: string): string {
+  return `[liyu_sticker:${id}]`;
+}
+
+export function parseStickerMessage(content: string): BuiltinSticker | null {
+  const match = /^\[liyu_sticker:([a-z0-9_]+)\]$/.exec(content.trim());
+  if (!match) return null;
+  return BUILTIN_STICKER_MAP.get(match[1]) ?? null;
+}
+
+export function formatMessagePreview(content: string): string {
+  const sticker = parseStickerMessage(content);
+  if (sticker) return `[表情包 · ${sticker.label}]`;
+  return content;
+}
+
+export interface CustomSticker {
+  id: string;
+  mediaId: string;
+  mimeType: string;
+  size: number;
+  fileName: string;
+  createdAt: number;
+}
+
+const CUSTOM_STICKERS_KEY = 'liyu_custom_stickers';
+
+export function loadCustomStickers(): CustomSticker[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_STICKERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as CustomSticker[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomStickers(list: CustomSticker[]): void {
+  try {
+    localStorage.setItem(CUSTOM_STICKERS_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}

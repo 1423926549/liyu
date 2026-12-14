@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Edit3, Plus, X } from 'lucide-react';
 import type { GroupInfo } from '../../../shared/protocol.ts';
 import { api } from '../services/api.ts';
@@ -22,6 +22,17 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
   const [nameInput, setNameInput] = useState(group?.name || conversation.title);
   const [inviting, setInviting] = useState(false);
   const [inviteIds, setInviteIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const invitableFriends = useMemo(() => {
     if (!group) return [];

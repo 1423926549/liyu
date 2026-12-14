@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Search, UserPlus, X } from 'lucide-react';
 import type { UserProfile } from '../../../shared/protocol.ts';
 import { api } from '../services/api.ts';
@@ -15,6 +15,17 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({ onClose }) => {
   const [results, setResults] = useState<Array<UserProfile & { isFriend: boolean }>>([]);
   const [searching, setSearching] = useState(false);
   const [sentIds, setSentIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -42,8 +53,14 @@ export const AddFriendModal: React.FC<AddFriendModalProps> = ({ onClose }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-40 bg-black/25 flex items-center justify-center p-4">
-      <div className="w-full max-w-[420px] bg-white rounded-2xl shadow-[0_16px_40px_rgba(15,23,42,0.12)] border border-[var(--wf-border)] overflow-hidden">
+    <div
+      className="fixed inset-0 z-40 bg-black/25 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-[420px] bg-white rounded-2xl shadow-[0_16px_40px_rgba(15,23,42,0.12)] border border-[var(--wf-border)] overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="px-5 py-4 border-b border-[var(--wf-border)] flex items-center justify-between">
           <h3 className="text-sm font-bold text-[var(--wf-text)]">添加好友</h3>
           <button

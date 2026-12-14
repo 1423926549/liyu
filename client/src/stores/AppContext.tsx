@@ -13,18 +13,19 @@ import type {
   UserProfile,
 } from '../../../shared/protocol.ts';
 import { makeDirectConvId, makeGroupConvId } from '../../../shared/protocol.ts';
+import { listen } from '@tauri-apps/api/event';
 import { api, ApiError } from '../services/api.ts';
 import {
+  isTauriRuntime,
   localDb,
   type LocalConversation,
   type LocalMessage,
   type StorageStats,
 } from '../services/localDb.ts';
 import {
-  ensureNotificationPermission,
   isAppWindowActive,
-  notifyIncoming,
-  syncTrayUnreadTooltip,
+  notifyIncomingMessage,
+  syncTrayUnreadState,
 } from '../services/notifier.ts';
 import { syncEngine } from '../services/syncEngine.ts';
 import { wsClient, type ConnectionStatus } from '../services/wsClient.ts';
@@ -64,6 +65,10 @@ interface AppContextValue {
   openGroupChat: (group: GroupInfo) => Promise<void>;
   sendTextMessage: (content: string) => Promise<void>;
   sendImageMessage: (file: File) => Promise<void>;
+  sendExistingImageMessage: (
+    mediaId: string,
+    meta: { mimeType: string; size: number; fileName?: string },
+  ) => Promise<void>;
   sendVoiceMessage: (blob: Blob, durationSec: number) => Promise<void>;
   sendFileMessage: (file: File) => Promise<void>;
   retryFailedMessage: (msg: LocalMessage) => Promise<void>;
@@ -273,38 +278,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       onNewMessagesBatch: (items) => {
         if (items.length === 0) return;
         const last = items[items.length - 1];
-        const sameConv = items.every((i) => i.convId === last.convId);
-        if (items.length === 1) {
-          void notifyIncoming({
-            title: last.title,
-            body:
-              last.convType === 'group'
-                ? `${last.senderName}: ${last.preview}`
-                : last.preview,
-            isDifferentConv: last.convId !== activeConvIdRef.current,
-          });
-        } else if (sameConv) {
-          void notifyIncoming({
-            title: last.title,
-            body: `收到 ${items.length} 条新消息：${last.preview}`,
-            isDifferentConv: last.convId !== activeConvIdRef.current,
-          });
-        } else {
-          void notifyIncoming({
-            title: '梨语',
-            body: `收到 ${items.length} 条新消息`,
-            isDifferentConv: true,
-          });
-        }
-      },
-      onNewFriendRequest: (info) => {
-        void notifyIncoming({
-          title: '新的好友申请',
-          body: info.greeting
-            ? `${info.fromNickname}：${info.greeting}`
-            : `${info.fromNickname} 请求添加你为好友`,
-          isDifferentConv: true,
+        void notifyIncomingMessage({
+          isDifferentConv: last.convId !== activeConvIdRef.current,
         });
+      },
+      onNewFriendRequest: () => {
+        void notifyIncomingMessage({ isDifferentConv: true });
       },
       onMomentUpdated: () => {
         setMomentRefreshTick((t) => t + 1);
@@ -318,7 +297,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const bootstrapSession = useCallback(
     async (tk: string, user: UserProfile) => {
       await localDb.openUserDb(user.id);
-      void ensureNotificationPermission();
       try {
         await refreshDirectory();
       } catch {
@@ -644,6 +622,57 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [activeConversation, reloadLocalConversationsAndMessages, showToast],
   );
 
+  const sendExistingImageMessage = useCallback(
+    async (
+      mediaId: string,
+      meta: { mimeType: string; size: number; fileName?: string },
+    ) => {
+      const me = currentUserRef.current;
+      const conv = activeConversation;
+      if (!me || !conv) return;
+
+      const clientMsgId = makeClientMsgId();
+      const now = Date.now();
+      const sentOk = wsClient.sendMessage({
+        clientMsgId,
+        convId: conv.convId,
+        convType: conv.convType,
+        targetId: conv.targetId,
+        msgType: 'image',
+        content: '[图片]',
+        mediaId,
+        mediaMeta: meta,
+      });
+
+      await localDb.insertOrUpdateMessage(
+        {
+          clientMsgId,
+          serverMsgId: null,
+          convId: conv.convId,
+          convType: conv.convType,
+          senderId: me.id,
+          targetId: conv.targetId,
+          msgType: 'image',
+          content: '[图片]',
+          mediaId,
+          mediaMetaJson: JSON.stringify(meta),
+          status: sentOk ? 'sending' : 'failed',
+          createdAt: now,
+          isMine: true,
+        },
+        conv.title,
+        conv.avatarColor,
+        false,
+      );
+
+      if (!sentOk) {
+        showToast('网络未连接，表情包发送失败，可点击重发');
+      }
+      await reloadLocalConversationsAndMessages();
+    },
+    [activeConversation, reloadLocalConversationsAndMessages, showToast],
+  );
+
   const sendVoiceMessage = useCallback(
     async (blob: Blob, durationSec: number) => {
       const me = currentUserRef.current;
@@ -836,8 +865,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   useEffect(() => {
-    syncTrayUnreadTooltip(currentUser ? totalUnread + pendingRequestCount : 0);
+    syncTrayUnreadState(currentUser ? totalUnread + pendingRequestCount : 0);
   }, [currentUser, totalUnread, pendingRequestCount]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listen('tray-activated', () => {
+      void localDb.listConversations().then((convs) => {
+        const latestUnread = convs
+          .filter((c) => c.unreadCount > 0)
+          .sort((a, b) => b.lastMsgTime - a.lastMsgTime)[0];
+        if (latestUnread) {
+          setActiveTab('chats');
+          void selectConversation(latestUnread.convId);
+        }
+      });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [selectConversation]);
 
   useEffect(() => {
     const handleReturnToForeground = () => {
@@ -904,6 +954,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     openGroupChat,
     sendTextMessage,
     sendImageMessage,
+    sendExistingImageMessage,
     sendVoiceMessage,
     sendFileMessage,
     retryFailedMessage,

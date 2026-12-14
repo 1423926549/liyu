@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { MessageSquarePlus, Plus, Search, UserPlus, X } from 'lucide-react';
+import { formatMessagePreview } from '../data/stickers.ts';
 import { localDb, type SearchMessageHit } from '../services/localDb.ts';
 import { useApp } from '../stores/AppContext.tsx';
 import { Avatar, GroupAvatar } from './Avatar.tsx';
@@ -244,7 +245,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                       </span>
                     </div>
                     <div className="text-xs text-[var(--wf-text-muted)] truncate mt-0.5">
-                      {hit.content}
+                      {formatMessagePreview(hit.content)}
                     </div>
                   </button>
                 ))}
@@ -301,7 +302,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                   </div>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
                     <span className="text-[12px] text-[var(--wf-text-muted)] truncate">
-                      {conv.lastMsgPreview || '点击开始聊天'}
+                      {conv.lastMsgPreview ? formatMessagePreview(conv.lastMsgPreview) : '点击开始聊天'}
                     </span>
                     {conv.unreadCount > 0 && (
                       <span className="min-w-[17px] h-[17px] px-1 rounded-full bg-[var(--wf-dot)] text-white text-[10px] font-semibold flex items-center justify-center shrink-0">

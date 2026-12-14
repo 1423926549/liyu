@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, X } from 'lucide-react';
 import { api } from '../services/api.ts';
 import { useApp } from '../stores/AppContext.tsx';
@@ -13,6 +13,17 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({ onClose }) =
   const [groupName, setGroupName] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const toggle = (id: string) => {
     setSelectedIds((prev) => {
@@ -52,9 +63,13 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({ onClose }) =
   };
 
   return (
-    <div className="fixed inset-0 z-40 bg-black/25 flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 z-40 bg-black/25 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
       <form
         onSubmit={handleCreate}
+        onClick={(e) => e.stopPropagation()}
         className="w-full max-w-[400px] bg-white rounded-2xl shadow-[0_16px_40px_rgba(15,23,42,0.12)] border border-[var(--wf-border)] overflow-hidden"
       >
         <div className="px-5 py-4 border-b border-[var(--wf-border)] flex items-center justify-between">

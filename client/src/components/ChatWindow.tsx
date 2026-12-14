@@ -14,7 +14,14 @@ import {
   Trash2,
   UploadCloud,
   Video,
+  X,
 } from 'lucide-react';
+import {
+  encodeStickerMessage,
+  parseStickerMessage,
+  type BuiltinSticker,
+  type CustomSticker,
+} from '../data/stickers.ts';
 import { getMediaUrl } from '../services/api.ts';
 import type { LocalMessage } from '../services/localDb.ts';
 import { useApp } from '../stores/AppContext.tsx';
@@ -24,6 +31,7 @@ import { EmojiPicker } from './EmojiPicker.tsx';
 import { FileMessageCard } from './FileMessageCard.tsx';
 import { GroupInfoDrawer } from './GroupInfoDrawer.tsx';
 import { ImageLightbox } from './ImageLightbox.tsx';
+import { StickerArt } from './StickerArt.tsx';
 import { VoiceMessageBubble } from './VoiceMessageBubble.tsx';
 
 function formatMsgTime(ts: number): string {
@@ -52,6 +60,7 @@ export const ChatWindow: React.FC = () => {
     groups,
     sendTextMessage,
     sendImageMessage,
+    sendExistingImageMessage,
     sendVoiceMessage,
     sendFileMessage,
     retryFailedMessage,
@@ -60,6 +69,9 @@ export const ChatWindow: React.FC = () => {
   const { startCall } = useCall();
 
   const [draft, setDraft] = useState('');
+  const [pendingImages, setPendingImages] = useState<
+    Array<{ id: string; file: File; previewUrl: string }>
+  >([]);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -81,6 +93,19 @@ export const ChatWindow: React.FC = () => {
   const recordTimerRef = useRef<number | null>(null);
   const recordStartTsRef = useRef<number>(0);
   const discardRecordingRef = useRef<boolean>(false);
+  const pendingImagesRef = useRef(pendingImages);
+  pendingImagesRef.current = pendingImages;
+
+  const focusTextarea = (caretPos?: number) => {
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      if (typeof caretPos === 'number') {
+        el.setSelectionRange(caretPos, caretPos);
+      }
+    });
+  };
 
   const stopRecordingCleanup = () => {
     if (recordTimerRef.current !== null) {
@@ -100,6 +125,10 @@ export const ChatWindow: React.FC = () => {
 
   useEffect(() => {
     setDrawerOpen(false);
+    setPendingImages((prev) => {
+      for (const item of prev) URL.revokeObjectURL(item.previewUrl);
+      return [];
+    });
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       discardRecordingRef.current = true;
       mediaRecorderRef.current.stop();
@@ -109,6 +138,9 @@ export const ChatWindow: React.FC = () => {
 
   useEffect(() => {
     return () => {
+      for (const item of pendingImagesRef.current) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         discardRecordingRef.current = true;
         mediaRecorderRef.current.stop();
@@ -183,18 +215,64 @@ export const ChatWindow: React.FC = () => {
     );
   }
 
+  const removePendingImage = (id: string) => {
+    setPendingImages((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.id !== id);
+    });
+    focusTextarea();
+  };
+
   const handleSend = async () => {
+    if (uploadingHint) return;
     const text = draft;
-    if (!text.trim()) return;
+    const imagesToSend = pendingImages;
+    if (!text.trim() && imagesToSend.length === 0) return;
+
     setDraft('');
-    await sendTextMessage(text);
-    textareaRef.current?.focus();
+    setPendingImages([]);
+
+    if (text.trim()) {
+      await sendTextMessage(text);
+    }
+
+    if (imagesToSend.length > 0) {
+      setUploadingHint(
+        imagesToSend.length > 1
+          ? `正在发送图片 (0/${imagesToSend.length})...`
+          : '正在发送图片...',
+      );
+      try {
+        for (let i = 0; i < imagesToSend.length; i += 1) {
+          if (imagesToSend.length > 1) {
+            setUploadingHint(`正在发送图片 (${i + 1}/${imagesToSend.length})...`);
+          }
+          await sendImageMessage(imagesToSend[i].file);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '图片发送失败');
+      } finally {
+        for (const item of imagesToSend) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+        setUploadingHint(null);
+      }
+    }
+
+    focusTextarea();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
+      return;
+    }
+    if (e.key === 'Backspace' && draft === '' && pendingImages.length > 0) {
+      e.preventDefault();
+      const last = pendingImages[pendingImages.length - 1];
+      if (last) removePendingImage(last.id);
     }
   };
 
@@ -227,16 +305,51 @@ export const ChatWindow: React.FC = () => {
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
     if (!items) return;
+    const imageFiles: File[] = [];
     for (const item of items) {
       if (item.type.startsWith('image/')) {
         const file = item.getAsFile();
-        if (file) {
-          e.preventDefault();
-          void handleUploadImage(file);
-          return;
-        }
+        if (file) imageFiles.push(file);
       }
     }
+    if (imageFiles.length === 0) return;
+
+    e.preventDefault();
+    const staged = imageFiles.map((file) => ({
+      id: `pimg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      file,
+      previewUrl: URL.createObjectURL(file),
+    }));
+    setPendingImages((prev) => [...prev, ...staged]);
+    focusTextarea();
+  };
+
+  const handleInsertEmoji = (emoji: string) => {
+    const el = textareaRef.current;
+    if (!el) {
+      setDraft((d) => `${d}${emoji}`);
+      focusTextarea();
+      return;
+    }
+    const start = el.selectionStart ?? draft.length;
+    const end = el.selectionEnd ?? draft.length;
+    const next = `${draft.slice(0, start)}${emoji}${draft.slice(end)}`;
+    setDraft(next);
+    focusTextarea(start + emoji.length);
+  };
+
+  const handleSendBuiltinSticker = async (sticker: BuiltinSticker) => {
+    await sendTextMessage(encodeStickerMessage(sticker.id));
+    focusTextarea();
+  };
+
+  const handleSendCustomSticker = async (sticker: CustomSticker) => {
+    await sendExistingImageMessage(sticker.mediaId, {
+      mimeType: sticker.mimeType,
+      size: sticker.size,
+      fileName: sticker.fileName,
+    });
+    focusTextarea();
   };
 
   const startVoiceRecording = async () => {
@@ -423,17 +536,23 @@ export const ChatWindow: React.FC = () => {
                   onNotify={showToast}
                   onError={showToast}
                 />
-              ) : (
-                <div
-                  className={`px-3.5 py-2.5 rounded-[18px] text-[13.5px] leading-[1.55] whitespace-pre-wrap break-words select-text ${
-                    msg.isMine
-                      ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)]'
-                      : 'bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]'
-                  }`}
-                >
-                  {msg.content}
-                </div>
-              )}
+              ) : (() => {
+                  const sticker = parseStickerMessage(msg.content);
+                  if (sticker) {
+                    return <StickerArt sticker={sticker} size="lg" />;
+                  }
+                  return (
+                    <div
+                      className={`px-3.5 py-2.5 rounded-[18px] text-[13.5px] leading-[1.55] whitespace-pre-wrap break-words select-text ${
+                        msg.isMine
+                          ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)]'
+                          : 'bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]'
+                      }`}
+                    >
+                      {msg.content}
+                    </div>
+                  );
+                })()}
 
               {/* Subtle timestamp + status beside bubble */}
               <div className="shrink-0 mb-0.5 flex items-center gap-1 text-[10px] text-[var(--wf-text-faint)]">
@@ -579,6 +698,32 @@ export const ChatWindow: React.FC = () => {
             </div>
           ) : (
             <div className="bg-[var(--wf-input-bg)] focus-within:bg-white border border-[var(--wf-border)] focus-within:border-[var(--wf-accent)] rounded-[24px] px-3.5 py-2 flex flex-col gap-1 transition-colors">
+              {pendingImages.length > 0 && (
+                <div className="flex flex-wrap gap-2 px-1 pt-1 pb-1.5 border-b border-[var(--wf-border)]/70">
+                  {pendingImages.map((item) => (
+                    <div
+                      key={item.id}
+                      className="relative group w-16 h-16 rounded-xl border border-[var(--wf-border)] bg-white overflow-hidden shrink-0"
+                    >
+                      <img
+                        src={item.previewUrl}
+                        alt={item.file.name || '待发送图片'}
+                        onClick={() => setLightboxUrl(item.previewUrl)}
+                        className="w-full h-full object-cover cursor-zoom-in"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removePendingImage(item.id)}
+                        title="移除图片"
+                        className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center cursor-pointer"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <textarea
                 ref={textareaRef}
                 value={draft}
@@ -588,7 +733,9 @@ export const ChatWindow: React.FC = () => {
                 rows={2}
                 placeholder={
                   uploadingHint ||
-                  '输入消息，Enter 发送，Shift+Enter 换行，支持粘贴或拖拽图片/文件'
+                  (pendingImages.length > 0
+                    ? '可继续输入文字，Enter 一并发送图片...'
+                    : '输入消息，Enter 发送，Shift+Enter 换行，支持粘贴图片预览后发送')
                 }
                 className="w-full px-1.5 pt-1 bg-transparent resize-none text-[13.5px] text-[var(--wf-text)] placeholder:text-[var(--wf-text-faint)] focus:outline-none select-text"
               />
@@ -599,15 +746,20 @@ export const ChatWindow: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setEmojiOpen((v) => !v)}
-                      title="表情"
+                      title="表情与表情包"
                       className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 flex items-center justify-center cursor-pointer"
                     >
                       <Smile className="w-[18px] h-[18px]" />
                     </button>
                     {emojiOpen && (
                       <EmojiPicker
-                        onSelect={(emoji) => setDraft((d) => `${d}${emoji}`)}
-                        onClose={() => setEmojiOpen(false)}
+                        onSelectEmoji={handleInsertEmoji}
+                        onSelectSticker={(st) => void handleSendBuiltinSticker(st)}
+                        onSelectCustomSticker={(cs) => void handleSendCustomSticker(cs)}
+                        onClose={() => {
+                          setEmojiOpen(false);
+                          focusTextarea();
+                        }}
                       />
                     )}
                   </div>
@@ -718,7 +870,7 @@ export const ChatWindow: React.FC = () => {
 
                 <button
                   type="button"
-                  disabled={!draft.trim()}
+                  disabled={(!draft.trim() && pendingImages.length === 0) || Boolean(uploadingHint)}
                   onClick={() => void handleSend()}
                   className="px-4 py-1.5 rounded-full bg-[var(--wf-accent)] hover:bg-[var(--wf-accent-hover)] disabled:opacity-40 text-[var(--wf-accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                 >

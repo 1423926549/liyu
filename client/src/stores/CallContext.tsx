@@ -6,12 +6,21 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import type {
   CallKind,
   CallSignalPayload,
   UserProfile,
 } from '../../../shared/protocol.ts';
-import { bringAppToFront, notifyIncoming } from '../services/notifier.ts';
+import { getMediaUrl } from '../services/api.ts';
+import { isTauriRuntime } from '../services/localDb.ts';
+import {
+  hideIncomingCallPopup,
+  isAppWindowActive,
+  notifyIncomingMessage,
+  playMessageSound,
+  showIncomingCallPopup,
+} from '../services/notifier.ts';
 import { wsClient } from '../services/wsClient.ts';
 import { useApp } from './AppContext.tsx';
 
@@ -63,7 +72,7 @@ function makeCallId(): string {
 }
 
 export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser, friends, showToast } = useApp();
+  const { token, currentUser, friends, showToast } = useApp();
 
   const [callState, setCallState] = useState<CallState>('idle');
   const [callKind, setCallKind] = useState<CallKind>('audio');
@@ -87,8 +96,10 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const timeoutTimerRef = useRef<number | null>(null);
   const elapsedTimerRef = useRef<number | null>(null);
   const friendsRef = useRef<UserProfile[]>(friends);
+  const tokenRef = useRef<string | null>(token);
 
   friendsRef.current = friends;
+  tokenRef.current = token;
   callStateRef.current = callState;
   callKindRef.current = callKind;
   peerInfoRef.current = peerInfo;
@@ -106,6 +117,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const cleanupCall = useCallback(() => {
     clearTimers();
+    void hideIncomingCallPopup();
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.ontrack = null;
@@ -333,6 +345,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const kind = callKindRef.current;
     if (!callId || !peer || callStateRef.current !== 'incoming') return;
 
+    void hideIncomingCallPopup();
     setCallState('connecting');
     const stream = await acquireMedia(kind);
     if (callIdRef.current !== callId) {
@@ -450,12 +463,6 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
             avatarColor: sig.fromUser?.avatarColor || friend?.avatarColor || '#3B82F6',
             avatarMediaId: sig.fromUser?.avatarMediaId ?? friend?.avatarMediaId ?? null,
           };
-          void bringAppToFront();
-          void notifyIncoming({
-            title: resolvedPeer.nickname,
-            body: sig.callKind === 'video' ? '邀请你进行视频通话' : '邀请你进行语音通话',
-            force: true,
-          });
           callIdRef.current = sig.callId;
           callKindRef.current = sig.callKind;
           peerInfoRef.current = resolvedPeer;
@@ -465,6 +472,24 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setPeerVideoEnabled(sig.callKind === 'video');
           setMinimized(false);
           setCallState('incoming');
+
+          const active = await isAppWindowActive();
+          if (!active && isTauriRuntime()) {
+            const avatarUrl =
+              resolvedPeer.avatarMediaId && tokenRef.current
+                ? getMediaUrl(resolvedPeer.avatarMediaId, tokenRef.current)
+                : null;
+            void showIncomingCallPopup({
+              callId: sig.callId,
+              peerName: resolvedPeer.nickname,
+              callKind: sig.callKind,
+              avatarColor: resolvedPeer.avatarColor,
+              avatarUrl,
+            });
+            void notifyIncomingMessage({ critical: true });
+          } else {
+            playMessageSound();
+          }
           return;
         }
 
@@ -568,6 +593,27 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       wsClient.setCallHandlers({});
     };
   }, [cleanupCall, createPeerConnection, currentUser, flushPendingIce, showToast]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listen<{ callId: string; action: 'accept' | 'reject' }>(
+      'call-popup-action',
+      (ev) => {
+        if (!ev.payload || ev.payload.callId !== callIdRef.current) return;
+        if (ev.payload.action === 'accept') {
+          void acceptCall();
+        } else if (ev.payload.action === 'reject') {
+          rejectCall();
+        }
+      },
+    ).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [acceptCall, rejectCall]);
 
   return (
     <CallContext.Provider

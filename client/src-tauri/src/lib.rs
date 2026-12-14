@@ -5,23 +5,118 @@ use db::{
     LocalContact, LocalConversation, LocalDbManager, LocalGroup, LocalMessage, SearchMessageHit,
     StorageStats,
 };
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, UserAttentionType, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, State, UserAttentionType, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
+
+#[derive(Clone, Default)]
+struct TrayAlertState {
+    flashing: Arc<AtomicBool>,
+    unread_count: Arc<AtomicUsize>,
+}
+
+impl TrayAlertState {
+    fn set_unread(&self, count: usize) {
+        self.unread_count.store(count, Ordering::Relaxed);
+        if count == 0 {
+            self.flashing.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn start_flashing(&self) {
+        self.flashing.store(true, Ordering::Relaxed);
+    }
+
+    fn stop_flashing(&self) {
+        self.flashing.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncomingCallPopupData {
+    call_id: String,
+    peer_name: String,
+    call_kind: String,
+    avatar_color: String,
+    avatar_url: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CallPopupActionEvent {
+    call_id: String,
+    action: String,
+}
+
+#[derive(Default)]
+struct IncomingCallPopupState {
+    current: Mutex<Option<IncomingCallPopupData>>,
+}
+
+fn clone_owned_image(src: &Image<'_>) -> Image<'static> {
+    Image::new_owned(src.rgba().to_vec(), src.width(), src.height())
+}
+
+fn make_blank_icon(w: u32, h: u32) -> Image<'static> {
+    Image::new_owned(vec![0u8; (w * h * 4) as usize], w, h)
+}
+
+fn make_badge_icon(base: &Image<'_>) -> Image<'static> {
+    let w = base.width();
+    let h = base.height();
+    let mut rgba = base.rgba().to_vec();
+    let cx = w as f32 * 0.78;
+    let cy = h as f32 * 0.22;
+    let r_outer = (w as f32 * 0.21).max(3.2);
+    let r_inner = (w as f32 * 0.15).max(2.2);
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * w + x) * 4) as usize;
+            if dist <= r_inner {
+                rgba[idx] = 239;
+                rgba[idx + 1] = 68;
+                rgba[idx + 2] = 68;
+                rgba[idx + 3] = 255;
+            } else if dist <= r_outer {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+
+    Image::new_owned(rgba, w, h)
+}
 
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = win.request_user_attention(None);
     }
 }
 
 #[tauri::command]
-fn show_and_focus_window(app: AppHandle) {
+fn show_and_focus_window(app: AppHandle, alert: State<'_, TrayAlertState>) {
+    alert.stop_flashing();
     show_main_window(&app);
 }
 
@@ -29,6 +124,32 @@ fn show_and_focus_window(app: AppHandle) {
 fn set_tray_tooltip(app: AppHandle, tooltip: String) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+#[tauri::command]
+fn set_tray_unread_state(
+    app: AppHandle,
+    alert: State<'_, TrayAlertState>,
+    unread_count: usize,
+    tooltip: String,
+) {
+    alert.set_unread(unread_count);
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+#[tauri::command]
+fn start_tray_flash(alert: State<'_, TrayAlertState>) {
+    alert.start_flashing();
+}
+
+#[tauri::command]
+fn stop_tray_flash(app: AppHandle, alert: State<'_, TrayAlertState>) {
+    alert.stop_flashing();
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.request_user_attention(None);
     }
 }
 
@@ -53,6 +174,108 @@ fn is_window_focused_and_visible(app: AppHandle) -> bool {
     let focused = win.is_focused().unwrap_or(false);
     let minimized = win.is_minimized().unwrap_or(false);
     visible && focused && !minimized
+}
+
+fn compute_call_popup_geometry(app: &AppHandle) -> (i32, i32, f64) {
+    const POPUP_W: f64 = 336.0;
+    const POPUP_H: f64 = 136.0;
+    const MARGIN: f64 = 16.0;
+
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let work = monitor.work_area();
+        let pw = (POPUP_W * scale).round() as i32;
+        let ph = (POPUP_H * scale).round() as i32;
+        let m = (MARGIN * scale).round() as i32;
+        let x = work.position.x + work.size.width as i32 - pw - m;
+        let y = work.position.y + work.size.height as i32 - ph - m;
+        return (x.max(0), y.max(0), scale);
+    }
+
+    (900, 600, 1.0)
+}
+
+#[tauri::command]
+fn show_incoming_call_popup(
+    app: AppHandle,
+    state: State<'_, IncomingCallPopupState>,
+    payload: IncomingCallPopupData,
+) -> Result<(), String> {
+    {
+        let mut guard = state.current.lock().map_err(|e| e.to_string())?;
+        *guard = Some(payload.clone());
+    }
+
+    let (phys_x, phys_y, scale) = compute_call_popup_geometry(&app);
+
+    if let Some(win) = app.get_webview_window("call-popup") {
+        let _ = win.set_position(PhysicalPosition::new(phys_x, phys_y));
+        let _ = win.show();
+        let _ = win.emit("incoming-call-data", payload);
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(
+        &app,
+        "call-popup",
+        WebviewUrl::App("index.html?popup=call".into()),
+    )
+    .title("梨语来电")
+    .inner_size(336.0, 136.0)
+    .position((phys_x as f64) / scale, (phys_y as f64) / scale)
+    .decorations(false)
+    .resizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .shadow(true)
+    .build()
+    .map_err(|e| format!("Failed to create call popup window: {e}"))?;
+
+    let _ = win.emit("incoming-call-data", payload);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_incoming_call_popup(app: AppHandle, state: State<'_, IncomingCallPopupState>) {
+    if let Ok(mut guard) = state.current.lock() {
+        *guard = None;
+    }
+    if let Some(win) = app.get_webview_window("call-popup") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn get_incoming_call_popup_data(
+    state: State<'_, IncomingCallPopupState>,
+) -> Option<IncomingCallPopupData> {
+    state.current.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn respond_incoming_call_popup(
+    app: AppHandle,
+    state: State<'_, IncomingCallPopupState>,
+    alert: State<'_, TrayAlertState>,
+    call_id: String,
+    action: String,
+) {
+    if let Ok(mut guard) = state.current.lock() {
+        *guard = None;
+    }
+    if let Some(win) = app.get_webview_window("call-popup") {
+        let _ = win.hide();
+    }
+    if action == "accept" {
+        alert.stop_flashing();
+        show_main_window(&app);
+    }
+    let _ = app.emit_to(
+        "main",
+        "call-popup-action",
+        CallPopupActionEvent { call_id, action },
+    );
 }
 
 fn resolve_settings(app: &AppHandle) -> Result<(PathBuf, Option<PathBuf>, AppSettings), String> {
@@ -316,27 +539,42 @@ fn get_storage_stats(state: State<'_, LocalDbManager>) -> Result<StorageStats, S
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let tray_alert = TrayAlertState::default();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            app.state::<TrayAlertState>().stop_flashing();
             show_main_window(app);
         }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(LocalDbManager::new())
-        .setup(|app| {
+        .manage(tray_alert.clone())
+        .manage(IncomingCallPopupState::default())
+        .setup(move |app| {
             let show_item = MenuItemBuilder::with_id("show", "打开梨语").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "退出梨语").build(app)?;
             let tray_menu = MenuBuilder::new(app)
                 .items(&[&show_item, &quit_item])
                 .build()?;
 
+            let normal_icon = app.default_window_icon().map(clone_owned_image);
+            let badge_icon = normal_icon.as_ref().map(make_badge_icon);
+            let blank_icon = normal_icon
+                .as_ref()
+                .map(|img| make_blank_icon(img.width(), img.height()));
+
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
                 .tooltip("梨语")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "show" => show_main_window(app),
+                    "show" => {
+                        app.state::<TrayAlertState>().stop_flashing();
+                        show_main_window(app);
+                        let _ = app.emit_to("main", "tray-activated", ());
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -350,22 +588,83 @@ pub fn run() {
                         button: MouseButton::Left,
                         ..
                     } => {
-                        show_main_window(tray.app_handle());
+                        let app = tray.app_handle();
+                        app.state::<TrayAlertState>().stop_flashing();
+                        show_main_window(app);
+                        let _ = app.emit_to("main", "tray-activated", ());
                     }
                     _ => {}
                 });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
+            if let Some(icon) = normal_icon.as_ref() {
+                tray_builder = tray_builder.icon(clone_owned_image(icon));
             }
             tray_builder.build(app)?;
+
+            if let (Some(normal), Some(badge), Some(blank)) = (normal_icon, badge_icon, blank_icon)
+            {
+                let app_handle = app.handle().clone();
+                let flash_flag = tray_alert.flashing.clone();
+                let unread_ref = tray_alert.unread_count.clone();
+
+                std::thread::spawn(move || {
+                    #[derive(PartialEq, Eq, Clone, Copy)]
+                    enum Displayed {
+                        Normal,
+                        Badge,
+                        Blank,
+                    }
+
+                    let mut current = Displayed::Normal;
+                    let mut blink_on = true;
+
+                    loop {
+                        std::thread::sleep(Duration::from_millis(480));
+                        let flashing = flash_flag.load(Ordering::Relaxed);
+                        let unread = unread_ref.load(Ordering::Relaxed);
+
+                        let next = if flashing {
+                            blink_on = !blink_on;
+                            if blink_on {
+                                Displayed::Badge
+                            } else {
+                                Displayed::Blank
+                            }
+                        } else if unread > 0 {
+                            Displayed::Badge
+                        } else {
+                            Displayed::Normal
+                        };
+
+                        if next != current {
+                            if let Some(tray) = app_handle.tray_by_id("main-tray") {
+                                let icon_to_set = match next {
+                                    Displayed::Normal => clone_owned_image(&normal),
+                                    Displayed::Badge => clone_owned_image(&badge),
+                                    Displayed::Blank => clone_owned_image(&blank),
+                                };
+                                let _ = tray.set_icon(Some(icon_to_set));
+                            }
+                            current = next;
+                        }
+                    }
+                });
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::Focused(true) => {
+                        window.app_handle().state::<TrayAlertState>().stop_flashing();
+                        let _ = window.request_user_attention(None);
+                    }
+                    _ => {}
                 }
             }
         })
@@ -374,8 +673,15 @@ pub fn run() {
             close_user_db,
             show_and_focus_window,
             set_tray_tooltip,
+            set_tray_unread_state,
+            start_tray_flash,
+            stop_tray_flash,
             request_window_attention,
             is_window_focused_and_visible,
+            show_incoming_call_popup,
+            hide_incoming_call_popup,
+            get_incoming_call_popup_data,
+            respond_incoming_call_popup,
             get_app_settings,
             update_app_settings,
             reset_app_settings,
