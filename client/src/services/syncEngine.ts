@@ -11,16 +11,36 @@ import { makeGroupConvId } from '../../../shared/protocol.ts';
 import { api } from './api.ts';
 import { localDb } from './localDb.ts';
 
+export interface NewMessageNotice {
+  convId: string;
+  convType: 'direct' | 'group';
+  title: string;
+  senderName: string;
+  preview: string;
+}
+
 export interface SyncContext {
   token: string;
   currentUserId: string;
   activeConvId: string | null;
   getContactMap: () => Map<string, UserProfile>;
   getGroupMap: () => Map<string, GroupInfo>;
+  isWindowActive?: () => Promise<boolean>;
   onRefreshNeeded: (opts?: { reloadDirectory?: boolean }) => Promise<void> | void;
   onPeerReadReceipt?: (convId: string, upToTs: number) => void;
   onIncomingDirectMessage?: (convId: string, senderId: string, createdAt: number) => void;
+  onNewMessagesBatch?: (items: NewMessageNotice[]) => void;
+  onNewFriendRequest?: (info: { fromNickname: string; greeting: string }) => void;
   onMomentUpdated?: () => void;
+}
+
+function formatMessageNoticePreview(p: ChatMessagePayload): string {
+  if (p.msgType === 'image') return '[图片]';
+  if (p.msgType === 'voice') return '[语音]';
+  if (p.msgType === 'file') {
+    return `[文件] ${p.mediaMeta?.fileName || '附件'}`;
+  }
+  return p.content || '[新消息]';
 }
 
 class SyncEngine {
@@ -37,6 +57,9 @@ class SyncEngine {
     try {
       let needReloadDirectory = false;
       let hasChanges = false;
+      const incomingNotices: NewMessageNotice[] = [];
+      const incomingFriendRequests: Array<{ fromNickname: string; greeting: string }> = [];
+      const windowActive = ctx.isWindowActive ? await ctx.isWindowActive() : true;
 
       do {
         this.rerunRequested = false;
@@ -63,6 +86,7 @@ class SyncEngine {
 
               let title = p.targetId;
               let avatarColor = '#07C160';
+              let senderName = '好友';
 
               if (p.convType === 'direct') {
                 const peerId = isMine ? p.targetId : p.senderId;
@@ -70,6 +94,7 @@ class SyncEngine {
                 if (peer) {
                   title = peer.nickname;
                   avatarColor = peer.avatarColor;
+                  senderName = peer.nickname;
                 } else {
                   needReloadDirectory = true;
                 }
@@ -78,13 +103,15 @@ class SyncEngine {
                 if (grp) {
                   title = grp.name;
                   avatarColor = '#07C160';
+                  const member = grp.members.find((m) => m.userId === p.senderId);
+                  senderName = member?.nickname || contacts.get(p.senderId)?.nickname || '群成员';
                 } else {
                   needReloadDirectory = true;
                 }
               }
 
-              const incrementUnread =
-                !isMine && !isSystem && ctx.activeConvId !== p.convId;
+              const isViewingConv = ctx.activeConvId === p.convId && windowActive;
+              const incrementUnread = !isMine && !isSystem && !isViewingConv;
 
               await localDb.insertOrUpdateMessage(
                 {
@@ -107,15 +134,30 @@ class SyncEngine {
                 incrementUnread,
               );
 
-              if (!isMine && !isSystem && p.convType === 'direct' && ctx.activeConvId === p.convId) {
-                ctx.onIncomingDirectMessage?.(p.convId, p.senderId, p.createdAt);
+              if (!isMine && !isSystem) {
+                incomingNotices.push({
+                  convId: p.convId,
+                  convType: p.convType,
+                  title,
+                  senderName,
+                  preview: formatMessageNoticePreview(p),
+                });
+                if (p.convType === 'direct' && isViewingConv) {
+                  ctx.onIncomingDirectMessage?.(p.convId, p.senderId, p.createdAt);
+                }
               }
             } else if (evt.eventType === 'read_receipt') {
               const p = evt.payload as ReadReceiptPayload;
               await localDb.markPeerMessagesRead(p.convId, p.upToTs);
               ctx.onPeerReadReceipt?.(p.convId, p.upToTs);
             } else if (evt.eventType === 'friend_request') {
-              const _p = evt.payload as FriendRequestEventPayload;
+              const p = evt.payload as FriendRequestEventPayload;
+              if (p.request?.toUserId === ctx.currentUserId) {
+                incomingFriendRequests.push({
+                  fromNickname: p.request.fromUser?.nickname || '新朋友',
+                  greeting: p.request.greeting || '',
+                });
+              }
               needReloadDirectory = true;
             } else if (evt.eventType === 'friend_accepted') {
               const _p = evt.payload as FriendAcceptedEventPayload;
@@ -149,6 +191,12 @@ class SyncEngine {
 
       if (hasChanges || needReloadDirectory) {
         await ctx.onRefreshNeeded({ reloadDirectory: needReloadDirectory });
+      }
+      if (incomingNotices.length > 0) {
+        ctx.onNewMessagesBatch?.(incomingNotices);
+      }
+      for (const reqInfo of incomingFriendRequests) {
+        ctx.onNewFriendRequest?.(reqInfo);
       }
     } finally {
       this.running = false;

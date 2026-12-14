@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bell,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -8,9 +9,16 @@ import {
   LogOut,
   RefreshCw,
   RotateCcw,
+  Volume2,
   X,
 } from 'lucide-react';
 import { isTauriRuntime, localDb } from '../services/localDb.ts';
+import {
+  ensureNotificationPermission,
+  getNotificationPrefs,
+  setNotificationPrefs,
+  type NotificationPrefs,
+} from '../services/notifier.ts';
 import {
   checkForAppUpdate,
   formatUpdaterError,
@@ -46,8 +54,9 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
   const [fileStorageDir, setFileStorageDir] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [appVersion, setAppVersion] = useState('0.1.0');
+  const [appVersion, setAppVersion] = useState('0.1.1');
   const [updateState, setUpdateState] = useState<UpdateUiState>({ status: 'idle' });
+  const [notifyPrefs, setNotifyPrefs] = useState<NotificationPrefs>(() => getNotificationPrefs());
 
   const isDesktop = isTauriRuntime();
 
@@ -75,6 +84,7 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
     e.preventDefault();
     setSaving(true);
     try {
+      setNotificationPrefs(notifyPrefs);
       const updated = await localDb.updateAppSettings(
         chatDataDir,
         fileStorageDir,
@@ -88,6 +98,21 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleToggleDesktopNotify = (nextVal: boolean) => {
+    const next = { ...notifyPrefs, desktopEnabled: nextVal };
+    setNotifyPrefs(next);
+    setNotificationPrefs(next);
+    if (nextVal) {
+      void ensureNotificationPermission();
+    }
+  };
+
+  const handleToggleSoundNotify = (nextVal: boolean) => {
+    const next = { ...notifyPrefs, soundEnabled: nextVal };
+    setNotifyPrefs(next);
+    setNotificationPrefs(next);
   };
 
   const handleResetPaths = async () => {
@@ -254,6 +279,48 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
                     : '网页预览模式下由浏览器管理本地缓存；在桌面客户端中可自定义本地文件夹路径。'}
                 </p>
               </div>
+            </div>
+
+            {/* Notifications & Tray */}
+            <div className="pt-4 border-t border-[var(--wf-border)] space-y-3">
+              <div className="text-xs font-semibold text-[var(--wf-text)] inline-flex items-center gap-1.5">
+                <Bell className="w-3.5 h-3.5 text-[var(--wf-accent)]" />
+                消息提醒与托盘
+              </div>
+
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <div className="text-xs text-[var(--wf-text)]">开启桌面消息提醒</div>
+                  <div className="text-[11px] text-[var(--wf-text-muted)]">
+                    最小化或后台运行时通过系统通知提醒新消息
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={notifyPrefs.desktopEnabled}
+                  onChange={(e) => handleToggleDesktopNotify(e.target.checked)}
+                  className="w-4 h-4 accent-[var(--wf-accent)] cursor-pointer shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div className="inline-flex items-center gap-1.5">
+                  <Volume2 className="w-3.5 h-3.5 text-[var(--wf-text-muted)]" />
+                  <span className="text-xs text-[var(--wf-text)]">新消息提示音</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={notifyPrefs.soundEnabled}
+                  onChange={(e) => handleToggleSoundNotify(e.target.checked)}
+                  className="w-4 h-4 accent-[var(--wf-accent)] cursor-pointer shrink-0"
+                />
+              </label>
+
+              {isDesktop && (
+                <p className="text-[11px] text-[var(--wf-text-faint)]">
+                  点击右上角关闭按钮将最小化到系统托盘并保持后台在线；右键点击托盘图标可彻底退出。
+                </p>
+              )}
             </div>
 
             {/* Software update */}

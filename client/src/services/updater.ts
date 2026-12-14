@@ -25,12 +25,12 @@ export type UpdateCheckResult =
 
 export async function getCurrentAppVersion(): Promise<string> {
   if (!isTauriRuntime()) {
-    return '0.1.0';
+    return '0.1.1';
   }
   try {
     return await getVersion();
   } catch {
-    return '0.1.0';
+    return '0.1.1';
   }
 }
 

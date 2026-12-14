@@ -11,6 +11,7 @@ import type {
   CallSignalPayload,
   UserProfile,
 } from '../../../shared/protocol.ts';
+import { bringAppToFront, notifyIncoming } from '../services/notifier.ts';
 import { wsClient } from '../services/wsClient.ts';
 import { useApp } from './AppContext.tsx';
 
@@ -449,6 +450,12 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
             avatarColor: sig.fromUser?.avatarColor || friend?.avatarColor || '#3B82F6',
             avatarMediaId: sig.fromUser?.avatarMediaId ?? friend?.avatarMediaId ?? null,
           };
+          void bringAppToFront();
+          void notifyIncoming({
+            title: resolvedPeer.nickname,
+            body: sig.callKind === 'video' ? '邀请你进行视频通话' : '邀请你进行语音通话',
+            force: true,
+          });
           callIdRef.current = sig.callId;
           callKindRef.current = sig.callKind;
           peerInfoRef.current = resolvedPeer;

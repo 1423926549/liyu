@@ -36,6 +36,15 @@ export function getMediaDownloadUrl(
   return fileName ? `${base}&name=${encodeURIComponent(fileName)}` : base;
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 async function request<T>(
   path: string,
   options: {
@@ -60,7 +69,7 @@ async function request<T>(
 
   const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
   if (!res.ok) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+    throw new ApiError(data.error || `请求失败 (${res.status})`, res.status);
   }
   return data;
 }

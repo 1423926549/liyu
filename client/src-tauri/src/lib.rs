@@ -8,7 +8,52 @@ use db::{
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use tauri::{AppHandle, Manager, State};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, UserAttentionType, WindowEvent};
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn show_and_focus_window(app: AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
+fn set_tray_tooltip(app: AppHandle, tooltip: String) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+#[tauri::command]
+fn request_window_attention(app: AppHandle, critical: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let kind = if critical {
+            UserAttentionType::Critical
+        } else {
+            UserAttentionType::Informational
+        };
+        let _ = win.request_user_attention(Some(kind));
+    }
+}
+
+#[tauri::command]
+fn is_window_focused_and_visible(app: AppHandle) -> bool {
+    let Some(win) = app.get_webview_window("main") else {
+        return false;
+    };
+    let visible = win.is_visible().unwrap_or(false);
+    let focused = win.is_focused().unwrap_or(false);
+    let minimized = win.is_minimized().unwrap_or(false);
+    visible && focused && !minimized
+}
 
 fn resolve_settings(app: &AppHandle) -> Result<(PathBuf, Option<PathBuf>, AppSettings), String> {
     let app_data_dir = app
@@ -272,12 +317,65 @@ fn get_storage_stats(state: State<'_, LocalDbManager>) -> Result<StorageStats, S
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(LocalDbManager::new())
+        .setup(|app| {
+            let show_item = MenuItemBuilder::with_id("show", "打开梨语").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "退出梨语").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .items(&[&show_item, &quit_item])
+                .build()?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("梨语")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => show_main_window(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        show_main_window(tray.app_handle());
+                    }
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             open_user_db,
             close_user_db,
+            show_and_focus_window,
+            set_tray_tooltip,
+            request_window_attention,
+            is_window_focused_and_visible,
             get_app_settings,
             update_app_settings,
             reset_app_settings,

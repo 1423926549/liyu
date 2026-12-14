@@ -13,18 +13,26 @@ import type {
   UserProfile,
 } from '../../../shared/protocol.ts';
 import { makeDirectConvId, makeGroupConvId } from '../../../shared/protocol.ts';
-import { api } from '../services/api.ts';
+import { api, ApiError } from '../services/api.ts';
 import {
   localDb,
   type LocalConversation,
   type LocalMessage,
   type StorageStats,
 } from '../services/localDb.ts';
+import {
+  ensureNotificationPermission,
+  isAppWindowActive,
+  notifyIncoming,
+  syncTrayUnreadTooltip,
+} from '../services/notifier.ts';
 import { syncEngine } from '../services/syncEngine.ts';
 import { wsClient, type ConnectionStatus } from '../services/wsClient.ts';
 
-const SESSION_TOKEN_KEY = 'weflow_session_token';
-const SESSION_USER_KEY = 'weflow_session_user';
+const AUTH_TOKEN_KEY = 'liyu_auth_token';
+const AUTH_USER_KEY = 'liyu_auth_user';
+const LEGACY_SESSION_TOKEN_KEY = 'weflow_session_token';
+const LEGACY_SESSION_USER_KEY = 'weflow_session_user';
 
 export type NavTab = 'chats' | 'contacts' | 'moments';
 
@@ -87,14 +95,19 @@ async function blobToBase64(blob: Blob): Promise<string> {
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [token, setToken] = useState<string | null>(() => {
     try {
-      return sessionStorage.getItem(SESSION_TOKEN_KEY);
+      return (
+        localStorage.getItem(AUTH_TOKEN_KEY) ||
+        sessionStorage.getItem(LEGACY_SESSION_TOKEN_KEY)
+      );
     } catch {
       return null;
     }
   });
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => {
     try {
-      const raw = sessionStorage.getItem(SESSION_USER_KEY);
+      const raw =
+        localStorage.getItem(AUTH_USER_KEY) ||
+        sessionStorage.getItem(LEGACY_SESSION_USER_KEY);
       return raw ? (JSON.parse(raw) as UserProfile) : null;
     } catch {
       return null;
@@ -243,6 +256,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       activeConvId: activeConvIdRef.current,
       getContactMap: () => new Map(friendsRef.current.map((f) => [f.id, f])),
       getGroupMap: () => new Map(groupsRef.current.map((g) => [g.id, g])),
+      isWindowActive: isAppWindowActive,
       onRefreshNeeded: async (opts) => {
         if (opts?.reloadDirectory) {
           await refreshDirectory();
@@ -256,6 +270,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       onIncomingDirectMessage: (convId, senderId, createdAt) => {
         wsClient.sendMarkRead(convId, senderId, createdAt);
       },
+      onNewMessagesBatch: (items) => {
+        if (items.length === 0) return;
+        const last = items[items.length - 1];
+        const sameConv = items.every((i) => i.convId === last.convId);
+        if (items.length === 1) {
+          void notifyIncoming({
+            title: last.title,
+            body:
+              last.convType === 'group'
+                ? `${last.senderName}: ${last.preview}`
+                : last.preview,
+            isDifferentConv: last.convId !== activeConvIdRef.current,
+          });
+        } else if (sameConv) {
+          void notifyIncoming({
+            title: last.title,
+            body: `收到 ${items.length} 条新消息：${last.preview}`,
+            isDifferentConv: last.convId !== activeConvIdRef.current,
+          });
+        } else {
+          void notifyIncoming({
+            title: '梨语',
+            body: `收到 ${items.length} 条新消息`,
+            isDifferentConv: true,
+          });
+        }
+      },
+      onNewFriendRequest: (info) => {
+        void notifyIncoming({
+          title: '新的好友申请',
+          body: info.greeting
+            ? `${info.fromNickname}：${info.greeting}`
+            : `${info.fromNickname} 请求添加你为好友`,
+          isDifferentConv: true,
+        });
+      },
       onMomentUpdated: () => {
         setMomentRefreshTick((t) => t + 1);
         if (activeTabRef.current !== 'moments') {
@@ -268,11 +318,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const bootstrapSession = useCallback(
     async (tk: string, user: UserProfile) => {
       await localDb.openUserDb(user.id);
-      await refreshDirectory();
+      void ensureNotificationPermission();
+      try {
+        await refreshDirectory();
+      } catch {
+        // Offline startup fallback: show cached SQLite conversations/contacts immediately
+        const [cachedContacts, cachedGroups] = await Promise.all([
+          localDb.listContacts().catch(() => []),
+          localDb.listGroups().catch(() => []),
+        ]);
+        if (cachedContacts.length > 0) {
+          setFriends(
+            cachedContacts.map((c) => ({
+              id: c.userId,
+              username: c.username,
+              wechatId: c.wechatId,
+              nickname: c.nickname,
+              avatarColor: c.avatarColor,
+              avatarMediaId: c.avatarMediaId ?? null,
+              signature: c.signature,
+              createdAt: c.createdAt,
+            })),
+          );
+        }
+        if (cachedGroups.length > 0) {
+          setGroups(
+            cachedGroups.map((g) => ({
+              id: g.groupId,
+              name: g.name,
+              ownerId: g.ownerId,
+              members: JSON.parse(g.membersJson || '[]'),
+              createdAt: g.updatedAt,
+              updatedAt: g.updatedAt,
+            })),
+          );
+        }
+        await reloadLocalConversationsAndMessages();
+      }
       wsClient.setListeners({
         onStatusChange: (status) => {
           setConnectionStatus(status);
           if (status === 'connected') {
+            void refreshDirectory().catch(() => {});
             void triggerSync();
           }
         },
@@ -297,26 +384,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
       });
       wsClient.connect(tk);
-      await triggerSync();
+      void triggerSync().catch(() => {});
     },
     [refreshDirectory, reloadLocalConversationsAndMessages, showToast, triggerSync],
   );
 
-  // Restore session on mount if sessionStorage has token
+  // Restore persisted session on mount
   useEffect(() => {
     if (token && currentUser) {
       api
         .getMe(token)
         .then((res) => {
           setCurrentUser(res.user);
-          sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(res.user));
+          localStorage.setItem(AUTH_TOKEN_KEY, token);
+          localStorage.setItem(AUTH_USER_KEY, JSON.stringify(res.user));
           return bootstrapSession(token, res.user);
         })
-        .catch(() => {
-          sessionStorage.removeItem(SESSION_TOKEN_KEY);
-          sessionStorage.removeItem(SESSION_USER_KEY);
-          setToken(null);
-          setCurrentUser(null);
+        .catch((err) => {
+          if (err instanceof ApiError && err.status === 401) {
+            localStorage.removeItem(AUTH_TOKEN_KEY);
+            localStorage.removeItem(AUTH_USER_KEY);
+            sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+            sessionStorage.removeItem(LEGACY_SESSION_USER_KEY);
+            setToken(null);
+            setCurrentUser(null);
+          } else {
+            // Keep persisted credentials on transient network/server errors
+            void bootstrapSession(token, currentUser);
+          }
         });
     }
     return () => {
@@ -327,8 +422,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loginWithAuthResult = useCallback(
     async (tk: string, user: UserProfile) => {
-      sessionStorage.setItem(SESSION_TOKEN_KEY, tk);
-      sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(user));
+      localStorage.setItem(AUTH_TOKEN_KEY, tk);
+      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
       tokenRef.current = tk;
       currentUserRef.current = user;
       setToken(tk);
@@ -343,8 +438,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const logout = useCallback(async () => {
     wsClient.disconnect();
     await localDb.closeUserDb();
-    sessionStorage.removeItem(SESSION_TOKEN_KEY);
-    sessionStorage.removeItem(SESSION_USER_KEY);
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    localStorage.removeItem(AUTH_USER_KEY);
+    sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+    sessionStorage.removeItem(LEGACY_SESSION_USER_KEY);
     setToken(null);
     setCurrentUser(null);
     setConversations([]);
@@ -722,7 +819,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const updateCurrentUser = useCallback((user: UserProfile) => {
     setCurrentUser(user);
     currentUserRef.current = user;
-    sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(user));
+    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
   }, []);
 
   const totalUnread = useMemo(
@@ -737,6 +834,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ).length,
     [friendRequests, currentUser?.id],
   );
+
+  useEffect(() => {
+    syncTrayUnreadTooltip(currentUser ? totalUnread + pendingRequestCount : 0);
+  }, [currentUser, totalUnread, pendingRequestCount]);
+
+  useEffect(() => {
+    const handleReturnToForeground = () => {
+      if (document.visibilityState === 'hidden') return;
+      const curConvId = activeConvIdRef.current;
+      if (!curConvId || !currentUserRef.current) return;
+      void isAppWindowActive().then(async (active) => {
+        if (!active) return;
+        const convs = await localDb.listConversations();
+        const cur = convs.find((c) => c.convId === curConvId);
+        if (cur && cur.unreadCount > 0) {
+          await localDb.clearUnread(curConvId);
+          const refreshed = await localDb.listConversations();
+          setConversations(refreshed);
+          if (cur.convType === 'direct') {
+            const msgs = await localDb.getMessages(curConvId, null, 50);
+            const latestIncoming = [...msgs].reverse().find((m) => !m.isMine);
+            if (latestIncoming) {
+              wsClient.sendMarkRead(curConvId, cur.targetId, latestIncoming.createdAt);
+            }
+          }
+          await refreshStorageStats();
+        }
+      });
+    };
+
+    window.addEventListener('focus', handleReturnToForeground);
+    document.addEventListener('visibilitychange', handleReturnToForeground);
+    return () => {
+      window.removeEventListener('focus', handleReturnToForeground);
+      document.removeEventListener('visibilitychange', handleReturnToForeground);
+    };
+  }, [refreshStorageStats]);
 
   const clearMomentUpdates = useCallback(() => {
     setHasMomentUpdates(false);
