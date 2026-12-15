@@ -360,6 +360,14 @@ export const ChatWindow: React.FC = () => {
     return candidates.filter((c) => c.nickname.toLowerCase().includes(q));
   }, [activeGroup, mentionState, currentUser]);
 
+  const selectedMessagesList = useMemo(
+    () =>
+      messages.filter(
+        (m) => m.msgType !== 'system' && selectedMsgIds.has(m.clientMsgId),
+      ),
+    [messages, selectedMsgIds],
+  );
+
   if (!activeConversation || !currentUser || !token) {
     return (
       <div className="flex-1 h-full bg-[var(--wf-canvas)] flex flex-col items-center justify-center text-[var(--wf-text-muted)] select-none p-8">
@@ -741,14 +749,6 @@ export const ChatWindow: React.FC = () => {
       return next;
     });
   };
-
-  const selectedMessagesList = useMemo(
-    () =>
-      messages.filter(
-        (m) => m.msgType !== 'system' && selectedMsgIds.has(m.clientMsgId),
-      ),
-    [messages, selectedMsgIds],
-  );
 
   const handleUploadImage = async (file: File) => {
     setUploadingHint('正在发送图片...');
