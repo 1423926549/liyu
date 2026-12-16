@@ -1,24 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   Bot,
   Check,
+  Clock,
   Eye,
   EyeOff,
   Image as ImageIcon,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Plus,
   RefreshCw,
+  Sparkles,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import {
+  AI_PERSONA_PRESETS,
   BOT_AVATAR_COLORS,
   createDefaultAiBot,
   fetchAiModels,
   requestAiChat,
   requestAiImage,
   type AiBotConfig,
+  type AiPersonaPreset,
+  type GroupReplyMode,
   type ImageApiMode,
 } from '../services/aiBots.ts';
 import { useApp } from '../stores/AppContext.tsx';
@@ -32,6 +40,8 @@ export const AiBotSettingsModal: React.FC = () => {
     closeAiSettings,
     saveAiBot,
     deleteAiBot,
+    triggerProactiveNow,
+    consolidateBotMemoryNow,
     showToast,
   } = useApp();
 
@@ -57,6 +67,19 @@ export const AiBotSettingsModal: React.FC = () => {
   const [testingImage, setTestingImage] = useState(false);
   const [testImagePreview, setTestImagePreview] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [triggeringProactive, setTriggeringProactive] = useState(false);
+  const [consolidatingMemory, setConsolidatingMemory] = useState(false);
+  const [promptExpanded, setPromptExpanded] = useState(false);
+  const isPromptDraggingRef = useRef(false);
+  const lastPromptScrollTopRef = useRef(0);
+
+  useEffect(() => {
+    const onMouseUp = () => {
+      isPromptDraggingRef.current = false;
+    };
+    window.addEventListener('mouseup', onMouseUp);
+    return () => window.removeEventListener('mouseup', onMouseUp);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -138,6 +161,83 @@ export const AiBotSettingsModal: React.FC = () => {
     }
   };
 
+  const buildCleanedDraft = (): AiBotConfig => {
+    const minM = Math.max(5, Math.min(1440, Number(draft.proactiveMinMinutes) || 45));
+    const maxM = Math.max(minM, Math.min(1440, Number(draft.proactiveMaxMinutes) || 150));
+    const startH = Math.max(0, Math.min(23, Math.floor(Number(draft.proactiveStartHour) || 0)));
+    const endH = Math.max(0, Math.min(23, Math.floor(Number(draft.proactiveEndHour) || 23)));
+    return {
+      ...draft,
+      name: draft.name.trim().slice(0, 24),
+      baseUrl: draft.baseUrl.trim(),
+      apiKey: draft.apiKey.trim(),
+      model: draft.model.trim(),
+      imageBaseUrl: draft.imageBaseUrl.trim(),
+      imageApiKey: draft.imageApiKey.trim(),
+      imageModel: draft.imageModel.trim(),
+      imageSize: draft.imageSize.trim() || '1024x1024',
+      groupOtherReplyChance: Math.max(0, Math.min(100, Number(draft.groupOtherReplyChance) ?? 100)),
+      botToBotMaxRounds: Math.max(0, Math.min(5, Math.floor(Number(draft.botToBotMaxRounds) ?? 2))),
+      proactiveMinMinutes: minM,
+      proactiveMaxMinutes: maxM,
+      proactiveStartHour: startH,
+      proactiveEndHour: endH,
+    };
+  };
+
+  const applyPersonaPreset = (preset: AiPersonaPreset) => {
+    setDraft((prev) => ({
+      ...prev,
+      avatarColor: preset.avatarColor,
+      temperature: preset.temperature,
+      humanStyleEnabled: preset.humanStyleEnabled,
+      groupOtherReplyChance: preset.groupOtherReplyChance,
+      systemPrompt: preset.systemPrompt,
+    }));
+    showToast(`已套用人设「${preset.label}」，可继续微调后保存`);
+  };
+
+  const handleTriggerProactiveTest = async () => {
+    if (!selectedBotId) {
+      showToast('请先点击右下角「保存机器人」后再测试');
+      return;
+    }
+    if (!draft.name.trim() || !draft.baseUrl.trim() || !draft.model.trim()) {
+      showToast('请先填写名称、Base URL 和对话模型');
+      return;
+    }
+    setTriggeringProactive(true);
+    try {
+      const cleaned = buildCleanedDraft();
+      await saveAiBot(cleaned);
+      setDraft(cleaned);
+      const ok = await triggerProactiveNow(cleaned.id);
+      if (ok) {
+        showToast(`「${cleaned.name}」已主动发出一条消息`);
+      }
+    } finally {
+      setTriggeringProactive(false);
+    }
+  };
+
+  const handleConsolidateMemory = async () => {
+    if (!selectedBotId) {
+      showToast('请先点击右下角「保存机器人」后再整理记忆');
+      return;
+    }
+    setConsolidatingMemory(true);
+    try {
+      const cleaned = buildCleanedDraft();
+      await saveAiBot(cleaned);
+      const updated = await consolidateBotMemoryNow(cleaned.id);
+      if (updated !== null) {
+        setDraft((p) => ({ ...p, memoryNotes: updated }));
+      }
+    } finally {
+      setConsolidatingMemory(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft.name.trim()) {
@@ -150,17 +250,7 @@ export const AiBotSettingsModal: React.FC = () => {
     }
     setSaving(true);
     try {
-      const cleaned: AiBotConfig = {
-        ...draft,
-        name: draft.name.trim().slice(0, 24),
-        baseUrl: draft.baseUrl.trim(),
-        apiKey: draft.apiKey.trim(),
-        model: draft.model.trim(),
-        imageBaseUrl: draft.imageBaseUrl.trim(),
-        imageApiKey: draft.imageApiKey.trim(),
-        imageModel: draft.imageModel.trim(),
-        imageSize: draft.imageSize.trim() || '1024x1024',
-      };
+      const cleaned = buildCleanedDraft();
       await saveAiBot(cleaned);
       setSelectedBotId(cleaned.id);
       setDraft(cleaned);
@@ -199,7 +289,7 @@ export const AiBotSettingsModal: React.FC = () => {
       onClick={closeAiSettings}
     >
       <div
-        className="w-full max-w-[780px] h-[84vh] max-h-[680px] bg-white rounded-2xl shadow-[0_24px_60px_rgba(15,23,42,0.2)] border border-[var(--wf-border)] overflow-hidden flex flex-col"
+        className="w-full max-w-[780px] h-[86vh] max-h-[760px] bg-white rounded-2xl shadow-[0_24px_60px_rgba(15,23,42,0.2)] border border-[var(--wf-border)] overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -437,16 +527,107 @@ export const AiBotSettingsModal: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-[var(--wf-text-muted)] mb-1">
-                    系统提示词（System Prompt）
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-[11px] font-medium text-[var(--wf-text-muted)] inline-flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 text-[var(--wf-accent)]" />
+                      内置人设模板（点击一键套用，可继续修改）
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 mb-3">
+                    {AI_PERSONA_PRESETS.map((preset) => {
+                      const isMatch = draft.systemPrompt.trim() === preset.systemPrompt.trim();
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => applyPersonaPreset(preset)}
+                          className={`p-2 rounded-xl border text-left cursor-pointer transition-colors ${
+                            isMatch
+                              ? 'border-[var(--wf-accent)] bg-[var(--wf-mine-bg)]/45'
+                              : 'border-[var(--wf-border)] bg-white hover:bg-[var(--wf-sidebar)]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 mb-0.5">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: preset.avatarColor }}
+                            />
+                            <span className="text-[11px] font-semibold text-[var(--wf-text)] truncate">
+                              {preset.label}
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-[var(--wf-accent)] truncate">
+                            {preset.tag}
+                          </div>
+                          <div className="text-[10px] text-[var(--wf-text-faint)] line-clamp-2 mt-0.5 leading-tight">
+                            {preset.description}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] text-[var(--wf-text-muted)]">
+                      系统提示词（System Prompt）
+                    </label>
+                    <div className="flex items-center gap-2.5 text-[11px]">
+                      <span className="text-[var(--wf-text-faint)]">
+                        {draft.systemPrompt.length} 字
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPromptExpanded((v) => !v)}
+                        className="text-[var(--wf-accent)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {promptExpanded ? (
+                          <>
+                            <Minimize2 className="w-3 h-3" />
+                            还原高度
+                          </>
+                        ) : (
+                          <>
+                            <Maximize2 className="w-3 h-3" />
+                            放大编辑
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
                   <textarea
-                    rows={2}
+                    rows={promptExpanded ? 14 : 7}
                     value={draft.systemPrompt}
                     onChange={(e) =>
                       setDraft((p) => ({ ...p, systemPrompt: e.target.value }))
                     }
-                    className="w-full px-3 py-2 text-xs bg-[var(--wf-input-bg)] border border-[var(--wf-border)] focus:bg-white focus:border-[var(--wf-accent)] rounded-xl focus:outline-none resize-none"
+                    onMouseDown={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const isOnScrollbar = e.clientX >= rect.right - 14;
+                      isPromptDraggingRef.current = !isOnScrollbar;
+                      lastPromptScrollTopRef.current = e.currentTarget.scrollTop;
+                    }}
+                    onScroll={(e) => {
+                      const el = e.currentTarget;
+                      if (isPromptDraggingRef.current) {
+                        const delta = el.scrollTop - lastPromptScrollTopRef.current;
+                        if (Math.abs(delta) > 10) {
+                          el.scrollTop =
+                            lastPromptScrollTopRef.current + Math.sign(delta) * 10;
+                        }
+                      }
+                      lastPromptScrollTopRef.current = el.scrollTop;
+                    }}
+                    onBlur={() => {
+                      isPromptDraggingRef.current = false;
+                    }}
+                    placeholder="可在这里设定机器人人设、说话风格、回复规则等..."
+                    className={`w-full px-3 py-2.5 text-xs leading-6 bg-[var(--wf-input-bg)] border border-[var(--wf-border)] focus:bg-white focus:border-[var(--wf-accent)] rounded-xl focus:outline-none resize-y overscroll-contain ${
+                      promptExpanded
+                        ? 'min-h-[300px] max-h-[480px]'
+                        : 'min-h-[160px] max-h-[360px]'
+                    }`}
                   />
                 </div>
 
@@ -507,6 +688,213 @@ export const AiBotSettingsModal: React.FC = () => {
                     {testChatResult}
                   </div>
                 )}
+              </div>
+
+              {/* Human-like Rhythm & Proactive Messaging */}
+              <div className="pt-4 border-t border-[var(--wf-border)] space-y-3">
+                <div className="text-xs font-semibold text-[var(--wf-text)] inline-flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[var(--wf-accent)]" />
+                  活人感与主动发消息
+                </div>
+
+                <label className="flex items-start gap-2 text-xs text-[var(--wf-text)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.humanStyleEnabled}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, humanStyleEnabled: e.target.checked }))
+                    }
+                    className="accent-[var(--wf-accent)] cursor-pointer mt-0.5"
+                  />
+                  <span>
+                    <span className="font-medium">拟人发言节奏</span>
+                    <span className="block text-[11px] text-[var(--wf-text-muted)]">
+                      日常聊天像真人一样拆成多条短气泡并显示“正在输入…”；问代码或长解答自动保持单条完整输出
+                    </span>
+                  </span>
+                </label>
+
+                <div className="rounded-xl border border-[var(--wf-border)] bg-[var(--wf-sidebar)]/40 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--wf-text)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draft.proactiveEnabled}
+                        onChange={(e) =>
+                          setDraft((p) => ({ ...p, proactiveEnabled: e.target.checked }))
+                        }
+                        className="accent-[var(--wf-accent)] cursor-pointer"
+                      />
+                      开启主动发消息（后台挂机时按随机间隔找你聊天）
+                    </label>
+                    <button
+                      type="button"
+                      disabled={triggeringProactive}
+                      onClick={() => void handleTriggerProactiveTest()}
+                      className="h-7 px-2.5 rounded-lg border border-[var(--wf-border)] bg-white hover:bg-[var(--wf-sidebar)] text-[11px] font-medium text-[var(--wf-text)] cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      {triggeringProactive ? '发送中...' : '立即主动发一条测试'}
+                    </button>
+                  </div>
+
+                  {draft.proactiveEnabled && (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="flex items-center gap-4 text-[11px] text-[var(--wf-text)]">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={draft.proactivePrivate}
+                            onChange={(e) =>
+                              setDraft((p) => ({ ...p, proactivePrivate: e.target.checked }))
+                            }
+                            className="accent-[var(--wf-accent)] cursor-pointer"
+                          />
+                          私聊主动找我
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={draft.proactiveGroup}
+                            onChange={(e) =>
+                              setDraft((p) => ({ ...p, proactiveGroup: e.target.checked }))
+                            }
+                            className="accent-[var(--wf-accent)] cursor-pointer"
+                          />
+                          已接入群聊偶尔冒泡
+                        </label>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-[var(--wf-text-muted)] mb-1">
+                            随机间隔（分钟，最小 5）
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              min={5}
+                              max={1440}
+                              value={draft.proactiveMinMinutes}
+                              onChange={(e) =>
+                                setDraft((p) => ({
+                                  ...p,
+                                  proactiveMinMinutes: Number(e.target.value) || 45,
+                                }))
+                              }
+                              className="w-full h-8 px-2.5 text-xs bg-white border border-[var(--wf-border)] rounded-lg focus:outline-none focus:border-[var(--wf-accent)]"
+                            />
+                            <span className="text-[11px] text-[var(--wf-text-muted)]">~</span>
+                            <input
+                              type="number"
+                              min={5}
+                              max={1440}
+                              value={draft.proactiveMaxMinutes}
+                              onChange={(e) =>
+                                setDraft((p) => ({
+                                  ...p,
+                                  proactiveMaxMinutes: Number(e.target.value) || 150,
+                                }))
+                              }
+                              className="w-full h-8 px-2.5 text-xs bg-white border border-[var(--wf-border)] rounded-lg focus:outline-none focus:border-[var(--wf-accent)]"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[var(--wf-text-muted)] mb-1">
+                            活跃时段（0-23 点，其余时间免打扰）
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              min={0}
+                              max={23}
+                              value={draft.proactiveStartHour}
+                              onChange={(e) =>
+                                setDraft((p) => ({
+                                  ...p,
+                                  proactiveStartHour: Math.max(
+                                    0,
+                                    Math.min(23, Number(e.target.value) || 0),
+                                  ),
+                                }))
+                              }
+                              className="w-full h-8 px-2.5 text-xs bg-white border border-[var(--wf-border)] rounded-lg focus:outline-none focus:border-[var(--wf-accent)]"
+                            />
+                            <span className="text-[11px] text-[var(--wf-text-muted)]">至</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={23}
+                              value={draft.proactiveEndHour}
+                              onChange={(e) =>
+                                setDraft((p) => ({
+                                  ...p,
+                                  proactiveEndHour: Math.max(
+                                    0,
+                                    Math.min(23, Number(e.target.value) || 23),
+                                  ),
+                                }))
+                              }
+                              className="w-full h-8 px-2.5 text-xs bg-white border border-[var(--wf-border)] rounded-lg focus:outline-none focus:border-[var(--wf-accent)]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-[var(--wf-text-faint)]">
+                        到点后会先结合当前时间与最近聊天判断是否有由头；无合适话题或已连发 2 条未回时会自动跳过，不机械打卡。
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Long-term Memory Notebook */}
+              <div className="pt-4 border-t border-[var(--wf-border)] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-[var(--wf-text)] inline-flex items-center gap-1.5">
+                    <BookOpen className="w-3.5 h-3.5 text-[var(--wf-accent)]" />
+                    长期记忆小本本
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <label className="inline-flex items-center gap-1 text-[var(--wf-text-muted)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draft.memoryAutoUpdate}
+                        onChange={(e) =>
+                          setDraft((p) => ({ ...p, memoryAutoUpdate: e.target.checked }))
+                        }
+                        className="accent-[var(--wf-accent)] cursor-pointer"
+                      />
+                      自动提炼记忆
+                    </label>
+                    <button
+                      type="button"
+                      disabled={consolidatingMemory}
+                      onClick={() => void handleConsolidateMemory()}
+                      className="h-6 px-2 rounded-lg border border-[var(--wf-border)] bg-white hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] cursor-pointer disabled:opacity-50"
+                    >
+                      {consolidatingMemory ? '整理中...' : '从聊天整理'}
+                    </button>
+                    {draft.memoryNotes.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setDraft((p) => ({ ...p, memoryNotes: '' }))}
+                        className="h-6 px-2 rounded-lg border border-[var(--wf-border)] bg-white hover:text-[#DC2626] text-[var(--wf-text-muted)] cursor-pointer"
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <textarea
+                  rows={4}
+                  value={draft.memoryNotes}
+                  onChange={(e) =>
+                    setDraft((p) => ({ ...p, memoryNotes: e.target.value }))
+                  }
+                  placeholder="记录用户偏好、作息习惯、近况或约定（开启“自动提炼记忆”后会在对话中逐步自动补充，也可手动编辑）"
+                  className="w-full px-3 py-2 text-xs leading-5 bg-[var(--wf-input-bg)] border border-[var(--wf-border)] focus:bg-white focus:border-[var(--wf-accent)] rounded-xl focus:outline-none resize-y overscroll-contain min-h-[88px]"
+                />
               </div>
 
               {/* Image Generation */}
@@ -673,8 +1061,113 @@ export const AiBotSettingsModal: React.FC = () => {
               <div className="pt-4 border-t border-[var(--wf-border)] space-y-2.5">
                 <div className="text-xs font-semibold text-[var(--wf-text)] inline-flex items-center gap-1.5">
                   <Users className="w-3.5 h-3.5 text-[var(--wf-accent)]" />
-                  接入群聊（当群内有人 @{draft.name || '机器人'} 时自动回复）
+                  接入群聊与回复方式
                 </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      {
+                        id: 'auto',
+                        label: '自动回复群消息（无需每次 @）',
+                      },
+                      {
+                        id: 'mention_only',
+                        label: `仅 @${draft.name || '机器人'} 时回复`,
+                      },
+                    ] as Array<{ id: GroupReplyMode; label: string }>
+                  ).map((modeOpt) => (
+                    <button
+                      key={modeOpt.id}
+                      type="button"
+                      onClick={() =>
+                        setDraft((p) => ({ ...p, groupReplyMode: modeOpt.id }))
+                      }
+                      className={`py-2 px-3 rounded-xl border text-[11px] font-medium text-left cursor-pointer transition-colors ${
+                        draft.groupReplyMode === modeOpt.id
+                          ? 'border-[var(--wf-accent)] bg-[var(--wf-mine-bg)]/45 text-[var(--wf-mine-text)]'
+                          : 'border-[var(--wf-border)] bg-white text-[var(--wf-text-muted)]'
+                      }`}
+                    >
+                      {modeOpt.label}
+                    </button>
+                  ))}
+                </div>
+                {draft.groupReplyMode === 'auto' && (
+                  <div className="rounded-xl border border-[var(--wf-border)] bg-[var(--wf-sidebar)]/40 p-3 space-y-2.5">
+                    <label className="inline-flex items-center gap-2 text-xs text-[var(--wf-text)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draft.groupOwnerAlwaysReply}
+                        onChange={(e) =>
+                          setDraft((p) => ({
+                            ...p,
+                            groupOwnerAlwaysReply: e.target.checked,
+                          }))
+                        }
+                        className="accent-[var(--wf-accent)] cursor-pointer"
+                      />
+                      <span>我发的消息必回（关闭后我也按下方概率触发）</span>
+                    </label>
+
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] mb-1">
+                        <span className="text-[var(--wf-text-muted)]">
+                          其他群友消息插话概率
+                        </span>
+                        <span className="font-semibold text-[var(--wf-accent)]">
+                          {draft.groupOtherReplyChance}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={draft.groupOtherReplyChance}
+                        onChange={(e) =>
+                          setDraft((p) => ({
+                            ...p,
+                            groupOtherReplyChance: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-[var(--wf-accent)] cursor-pointer"
+                      />
+                      <div className="text-[10px] text-[var(--wf-text-faint)]">
+                        被 @机器人 时始终 100% 回复；调低插话概率可避免在群里每句都硬接。
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-[var(--wf-border)] bg-white p-3 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-[var(--wf-text)]">
+                      群内多 AI 互相接话上限
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {[0, 1, 2, 3].map((rounds) => (
+                        <button
+                          key={rounds}
+                          type="button"
+                          onClick={() =>
+                            setDraft((p) => ({ ...p, botToBotMaxRounds: rounds }))
+                          }
+                          className={`px-2 py-0.5 rounded-lg border text-[11px] cursor-pointer transition-colors ${
+                            draft.botToBotMaxRounds === rounds
+                              ? 'border-[var(--wf-accent)] bg-[var(--wf-mine-bg)]/50 text-[var(--wf-mine-text)] font-semibold'
+                              : 'border-[var(--wf-border)] bg-white text-[var(--wf-text-muted)]'
+                          }`}
+                        >
+                          {rounds === 0 ? '禁止互聊' : `${rounds} 轮`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="text-[10px] text-[var(--wf-text-faint)]">
+                    允许不同成员接入的 AI 在群里互相拌嘴最多几轮后自动停下，防止死循环刷屏。
+                  </div>
+                </div>
+
                 {groups.length === 0 ? (
                   <div className="text-[11px] text-[var(--wf-text-faint)]">
                     当前暂无群聊，创建或加入群聊后可在此勾选中枢接入

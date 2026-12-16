@@ -1,6 +1,6 @@
 [package]
 name = "weflow-desktop"
-version = "0.1.7"
+version = "0.1.8"
 description = "WeFlow — WeChat-inspired Local-First Desktop IM"
 authors = ["WeFlow"]
 edition = "2021"

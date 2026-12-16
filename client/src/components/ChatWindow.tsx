@@ -58,6 +58,7 @@ import { ForwardDetailModal } from './ForwardDetailModal.tsx';
 import { ForwardModal } from './ForwardModal.tsx';
 import { GroupInfoDrawer } from './GroupInfoDrawer.tsx';
 import { ImageLightbox } from './ImageLightbox.tsx';
+import { MarkdownMessage } from './MarkdownMessage.tsx';
 import { StickerArt } from './StickerArt.tsx';
 import { VoiceMessageBubble } from './VoiceMessageBubble.tsx';
 
@@ -1143,7 +1144,7 @@ export const ChatWindow: React.FC = () => {
               ))}
 
             <div
-              className={`max-w-[70%] flex flex-col ${
+              className={`${isBotBubble && isLeftSide ? 'max-w-[78%]' : 'max-w-[70%]'} flex flex-col ${
                 isLeftSide ? 'items-start' : 'items-end'
               }`}
             >
@@ -1234,6 +1235,13 @@ export const ChatWindow: React.FC = () => {
                               聊天记录
                             </div>
                           </button>
+                        );
+                      }
+                      if (isBotBubble && isLeftSide) {
+                        return (
+                          <div className="px-4 py-3 rounded-[18px] bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]">
+                            <MarkdownMessage content={textBody} />
+                          </div>
                         );
                       }
                       return (
@@ -1374,13 +1382,17 @@ export const ChatWindow: React.FC = () => {
               <div className="text-[11px] text-[var(--wf-text-muted)] flex items-center gap-1.5">
                 {activeGroup ? (
                   botBusyConvIds.has(activeConversation.convId) ? (
-                    <span className="text-[#4F46E5] font-medium">AI 机器人正在回复...</span>
+                    <span className="text-[var(--wf-accent)] font-medium">AI 正在输入...</span>
                   ) : (
                     <span>群聊</span>
                   )
                 ) : isBotConv(activeConversation.convId) ? (
                   botBusyConvIds.has(activeConversation.convId) ? (
-                    <span className="text-[#4F46E5] font-medium">正在思考或生成中...</span>
+                    activeBot?.humanStyleEnabled !== false ? (
+                      <span className="text-[var(--wf-accent)] font-medium">对方正在输入...</span>
+                    ) : (
+                      <span className="text-[#4F46E5] font-medium">正在思考或生成中...</span>
+                    )
                   ) : (
                     <span>
                       模型：{activeBot?.model || '未配置'} · 支持文本对话与 /画 生图

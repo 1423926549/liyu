@@ -165,7 +165,7 @@ class SyncEngine {
                       await localDb.setConversationMention(p.convId, true);
                     }
                   }
-                  if (!bot && Date.now() - p.createdAt < 120_000) {
+                  if ((!bot || !bot.partial) && Date.now() - p.createdAt < 120_000) {
                     groupTextTriggers.push(p);
                   }
                 }

@@ -24,6 +24,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
     onlineUserIds,
     aiBots,
     toggleBotInGroup,
+    setBotGroupReplyMode,
     openAiSettings,
     clearBotChatHistory,
     refreshDirectory,
@@ -274,36 +275,56 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                     .filter((b) => b.enabled)
                     .map((bot) => {
                       const joined = bot.enabledGroupIds.includes(group.id);
+                      const isAuto = bot.groupReplyMode !== 'mention_only';
                       return (
-                        <button
+                        <div
                           key={bot.id}
-                          type="button"
-                          onClick={() =>
-                            void toggleBotInGroup(bot.id, group.id, !joined)
-                          }
-                          className="w-full bg-white px-2.5 py-2 rounded-xl border border-[var(--wf-border)] flex items-center justify-between gap-2 text-xs hover:bg-white/80 cursor-pointer"
+                          className="bg-white px-2.5 py-2 rounded-xl border border-[var(--wf-border)] flex items-center justify-between gap-2 text-xs"
                         >
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
                             <BotAvatar color={bot.avatarColor} size="xs" />
                             <span className="truncate font-medium text-[var(--wf-text)]">
                               {bot.name}
                             </span>
+                            {joined && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void setBotGroupReplyMode(
+                                    bot.id,
+                                    isAuto ? 'mention_only' : 'auto',
+                                  )
+                                }
+                                title="点击切换回复方式"
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 cursor-pointer ${
+                                  isAuto
+                                    ? 'bg-[#EEF2FF] text-[#4F46E5]'
+                                    : 'bg-[var(--wf-sidebar)] text-[var(--wf-text-muted)]'
+                                }`}
+                              >
+                                {isAuto ? '自动回复' : '仅@回复'}
+                              </button>
+                            )}
                           </div>
-                          <span
-                            className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void toggleBotInGroup(bot.id, group.id, !joined)
+                            }
+                            aria-label={`开关 ${bot.name}`}
+                            className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 cursor-pointer ${
                               joined
                                 ? 'bg-[var(--wf-accent)] justify-end'
                                 : 'bg-[#CBD5E1] justify-start'
                             }`}
                           >
                             <span className="w-3.5 h-3.5 rounded-full bg-white shadow-sm" />
-                          </span>
-                        </button>
+                          </button>
+                        </div>
                       );
                     })}
                   <p className="text-[10px] text-[var(--wf-text-faint)] leading-relaxed">
-                    在群里发送 <code className="px-1 bg-white rounded">@机器人名 问题</code> 或{' '}
-                    <code className="px-1 bg-white rounded">@机器人名 /画 描述</code> 即可触发回复。
+                    「自动回复」模式下在群里直接发言即可响应（发送 <code className="px-1 bg-white rounded">/画 描述</code> 可生图）；也可以切换为「仅@回复」。
                   </p>
                 </div>
               )}
