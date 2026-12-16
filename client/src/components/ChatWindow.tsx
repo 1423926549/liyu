@@ -23,14 +23,21 @@ import {
   Undo2,
   UploadCloud,
   Video,
+  Wand2,
   X,
 } from 'lucide-react';
-import { MESSAGE_RECALL_WINDOW_MS, isFileHelperConv } from '../../../shared/protocol.ts';
+import {
+  MESSAGE_RECALL_WINDOW_MS,
+  extractBotId,
+  isBotConv,
+  isFileHelperConv,
+} from '../../../shared/protocol.ts';
 import {
   encodeQuotedMessage,
   encodeStickerMessage,
   formatMessagePreview,
   loadCustomStickers,
+  parseBotMessage,
   parseForwardedBundle,
   parseQuotedMessage,
   parseStickerMessage,
@@ -44,7 +51,7 @@ import { getMediaUrl } from '../services/api.ts';
 import { isTauriRuntime, localDb, type LocalMessage } from '../services/localDb.ts';
 import { getFriendDisplayName, useApp } from '../stores/AppContext.tsx';
 import { useCall } from '../stores/CallContext.tsx';
-import { Avatar, FileHelperAvatar, GroupAvatar } from './Avatar.tsx';
+import { Avatar, BotAvatar, FileHelperAvatar, GroupAvatar } from './Avatar.tsx';
 import { EmojiPicker } from './EmojiPicker.tsx';
 import { FileMessageCard } from './FileMessageCard.tsx';
 import { ForwardDetailModal } from './ForwardDetailModal.tsx';
@@ -112,6 +119,11 @@ export const ChatWindow: React.FC = () => {
     onlineUserIds,
     typingConvIds,
     sendTypingStatus,
+    aiBots,
+    botBusyConvIds,
+    openAiSettings,
+    clearBotChatHistory,
+    sendBotImageMessage,
     showToast,
   } = useApp();
   const { startCall } = useCall();
@@ -149,6 +161,7 @@ export const ChatWindow: React.FC = () => {
     endIdx: number;
   } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [botImageMode, setBotImageMode] = useState(false);
 
   // Voice recording state
   const [recording, setRecording] = useState(false);
@@ -221,6 +234,7 @@ export const ChatWindow: React.FC = () => {
     setForwardDialog(null);
     setForwardDetailBundle(null);
     setMentionState(null);
+    setBotImageMode(false);
     setPendingImages((prev) => {
       for (const item of prev) URL.revokeObjectURL(item.previewUrl);
       return [];
@@ -331,15 +345,61 @@ export const ChatWindow: React.FC = () => {
     return groups.find((g) => g.id === activeConversation.targetId) ?? null;
   }, [activeConversation, groups]);
 
+  const activeBot = useMemo(() => {
+    if (!activeConversation || !isBotConv(activeConversation.convId)) return null;
+    const bid = extractBotId(activeConversation.convId);
+    return bid ? aiBots.find((b) => b.id === bid) ?? null : null;
+  }, [activeConversation, aiBots]);
+
   const mentionOptions = useMemo(() => {
     if (!activeGroup || !mentionState || !currentUser) return [];
     const q = mentionState.query.trim().toLowerCase();
+    const botCandidates: Array<{
+      id: string;
+      nickname: string;
+      avatarColor: string;
+      avatarMediaId?: string | null;
+      isAll?: boolean;
+      isBot?: boolean;
+    }> = [];
+    const seenBotNames = new Set<string>();
+    for (const bot of aiBots) {
+      if (bot.enabled && bot.enabledGroupIds.includes(activeGroup.id) && bot.name.trim()) {
+        const key = bot.name.trim().toLowerCase();
+        if (!seenBotNames.has(key)) {
+          seenBotNames.add(key);
+          botCandidates.push({
+            id: `bot_${bot.id}`,
+            nickname: bot.name.trim(),
+            avatarColor: bot.avatarColor,
+            isBot: true,
+          });
+        }
+      }
+    }
+    for (const m of messages) {
+      const { bot: msgBot } = parseBotMessage(m.content);
+      if (msgBot && msgBot.name.trim()) {
+        const key = msgBot.name.trim().toLowerCase();
+        if (!seenBotNames.has(key)) {
+          seenBotNames.add(key);
+          botCandidates.push({
+            id: `bot_seen_${key}`,
+            nickname: msgBot.name.trim(),
+            avatarColor: msgBot.avatarColor || '#6366F1',
+            isBot: true,
+          });
+        }
+      }
+    }
+
     const candidates: Array<{
       id: string;
       nickname: string;
       avatarColor: string;
       avatarMediaId?: string | null;
       isAll?: boolean;
+      isBot?: boolean;
     }> = [
       {
         id: '__all__',
@@ -347,6 +407,7 @@ export const ChatWindow: React.FC = () => {
         avatarColor: '#EF4444',
         isAll: true,
       },
+      ...botCandidates,
       ...activeGroup.members
         .filter((m) => m.userId !== currentUser.id)
         .map((m) => ({
@@ -358,7 +419,7 @@ export const ChatWindow: React.FC = () => {
     ];
     if (!q) return candidates;
     return candidates.filter((c) => c.nickname.toLowerCase().includes(q));
-  }, [activeGroup, mentionState, currentUser]);
+  }, [activeGroup, mentionState, currentUser, aiBots, messages]);
 
   const selectedMessagesList = useMemo(
     () =>
@@ -407,10 +468,14 @@ export const ChatWindow: React.FC = () => {
     emitTypingStop();
 
     if (text.trim()) {
-      const payloadText = quoteToSend
-        ? encodeQuotedMessage(quoteToSend, text.trim())
-        : text;
-      await sendTextMessage(payloadText);
+      if (isBotConv(activeConversation.convId) && botImageMode) {
+        await sendBotImageMessage(text.trim());
+      } else {
+        const payloadText = quoteToSend
+          ? encodeQuotedMessage(quoteToSend, text.trim())
+          : text;
+        await sendTextMessage(payloadText);
+      }
     }
 
     if (imagesToSend.length > 0) {
@@ -588,7 +653,7 @@ export const ChatWindow: React.FC = () => {
     const textToCopy =
       msg.msgType === 'file'
         ? mediaMeta.fileName || msg.content
-        : parseQuotedMessage(msg.content).body;
+        : parseQuotedMessage(parseBotMessage(msg.content).body).body;
     try {
       await navigator.clipboard.writeText(textToCopy);
       showToast('已复制');
@@ -751,6 +816,10 @@ export const ChatWindow: React.FC = () => {
   };
 
   const handleUploadImage = async (file: File) => {
+    if (isBotConv(activeConversation.convId)) {
+      showToast('AI 对话暂仅支持文字或 /画 生成图片');
+      return;
+    }
     setUploadingHint('正在发送图片...');
     try {
       await sendImageMessage(file);
@@ -762,6 +831,10 @@ export const ChatWindow: React.FC = () => {
   };
 
   const handleUploadAnyFile = async (file: File) => {
+    if (isBotConv(activeConversation.convId)) {
+      showToast('AI 对话暂仅支持文字或 /画 生成图片');
+      return;
+    }
     if (file.type.startsWith('image/')) {
       await handleUploadImage(file);
       return;
@@ -789,6 +862,10 @@ export const ChatWindow: React.FC = () => {
     if (imageFiles.length === 0) return;
 
     e.preventDefault();
+    if (isBotConv(activeConversation.convId)) {
+      showToast('AI 对话暂仅支持文字或 /画 生成图片');
+      return;
+    }
     const staged = imageFiles.map((file) => ({
       id: `pimg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       file,
@@ -949,12 +1026,34 @@ export const ChatWindow: React.FC = () => {
       );
     }
 
-    const senderInfo = userDirectory.get(msg.senderId) ?? {
-      nickname: msg.isMine ? currentUser.nickname : activeConversation.title,
-      avatarColor: msg.isMine ? currentUser.avatarColor : activeConversation.avatarColor,
-    };
+    const { bot: msgBot, body: unbottedContent } = parseBotMessage(msg.content);
+    const isBotBubble = Boolean(msgBot) || isBotConv(activeConversation.convId);
+    const isLeftSide = !msg.isMine || Boolean(msgBot);
 
-    let mediaMeta: { mimeType?: string; durationSec?: number; size?: number; fileName?: string } = {};
+    const senderInfo = msgBot
+      ? {
+          nickname: msgBot.name,
+          avatarColor: msgBot.avatarColor || '#6366F1',
+          avatarMediaId: null as string | null,
+        }
+      : isBotConv(activeConversation.convId) && !msg.isMine
+      ? {
+          nickname: activeBot?.name || activeConversation.title,
+          avatarColor: activeBot?.avatarColor || activeConversation.avatarColor,
+          avatarMediaId: null as string | null,
+        }
+      : userDirectory.get(msg.senderId) ?? {
+          nickname: msg.isMine ? currentUser.nickname : activeConversation.title,
+          avatarColor: msg.isMine ? currentUser.avatarColor : activeConversation.avatarColor,
+        };
+
+    let mediaMeta: {
+      mimeType?: string;
+      durationSec?: number;
+      size?: number;
+      fileName?: string;
+      localDataUrl?: string;
+    } = {};
     if (msg.mediaMetaJson) {
       try {
         mediaMeta = JSON.parse(msg.mediaMetaJson) as typeof mediaMeta;
@@ -964,7 +1063,11 @@ export const ChatWindow: React.FC = () => {
     }
 
     const imgUrl =
-      msg.msgType === 'image' && msg.mediaId ? getMediaUrl(msg.mediaId, token) : null;
+      msg.msgType === 'image'
+        ? msg.mediaId
+          ? getMediaUrl(msg.mediaId, token)
+          : mediaMeta.localDataUrl || null
+        : null;
 
     const openMsgContextMenu = (e: React.MouseEvent) => {
       e.preventDefault();
@@ -980,7 +1083,9 @@ export const ChatWindow: React.FC = () => {
     };
 
     const { quote: parsedQuote, body: textBody } =
-      msg.msgType === 'text' ? parseQuotedMessage(msg.content) : { quote: null, body: msg.content };
+      msg.msgType === 'text'
+        ? parseQuotedMessage(unbottedContent)
+        : { quote: null, body: unbottedContent };
 
     const isSelected = multiSelectMode && selectedMsgIds.has(msg.clientMsgId);
 
@@ -1022,30 +1127,38 @@ export const ChatWindow: React.FC = () => {
 
           <div
             className={`flex-1 flex items-start gap-2.5 min-w-0 ${
-              msg.isMine ? 'flex-row-reverse' : 'flex-row'
+              isLeftSide ? 'flex-row' : 'flex-row-reverse'
             }`}
           >
-            {!msg.isMine && (
-              <Avatar
-                name={senderInfo.nickname}
-                color={senderInfo.avatarColor}
-                avatarMediaId={senderInfo.avatarMediaId}
-                size="sm"
-              />
-            )}
+            {isLeftSide &&
+              (isBotBubble ? (
+                <BotAvatar color={senderInfo.avatarColor} size="sm" />
+              ) : (
+                <Avatar
+                  name={senderInfo.nickname}
+                  color={senderInfo.avatarColor}
+                  avatarMediaId={senderInfo.avatarMediaId}
+                  size="sm"
+                />
+              ))}
 
             <div
               className={`max-w-[70%] flex flex-col ${
-                msg.isMine ? 'items-end' : 'items-start'
+                isLeftSide ? 'items-start' : 'items-end'
               }`}
             >
-              {activeConversation.convType === 'group' && !msg.isMine && (
-                <span className="text-[11px] text-[var(--wf-text-muted)] mb-1 px-0.5">
-                  {senderInfo.nickname}
+              {activeConversation.convType === 'group' && isLeftSide && (
+                <span className="text-[11px] text-[var(--wf-text-muted)] mb-1 px-0.5 inline-flex items-center gap-1">
+                  <span>{senderInfo.nickname}</span>
+                  {msgBot && (
+                    <span className="px-1 rounded bg-[#EEF2FF] text-[#4F46E5] text-[9px] font-bold">
+                      AI
+                    </span>
+                  )}
                 </span>
               )}
 
-              <div className={`flex items-end gap-2 ${msg.isMine ? 'flex-row-reverse' : ''}`}>
+              <div className={`flex items-end gap-2 ${isLeftSide ? '' : 'flex-row-reverse'}`}>
                 <div
                   onContextMenu={multiSelectMode ? undefined : openMsgContextMenu}
                   className={multiSelectMode ? 'pointer-events-none' : undefined}
@@ -1066,7 +1179,7 @@ export const ChatWindow: React.FC = () => {
                       mediaId={msg.mediaId}
                       token={token}
                       durationSec={mediaMeta.durationSec}
-                      isMine={msg.isMine}
+                      isMine={!isLeftSide}
                     />
                   ) : msg.msgType === 'file' && msg.mediaId ? (
                     <FileMessageCard
@@ -1074,7 +1187,7 @@ export const ChatWindow: React.FC = () => {
                       token={token}
                       fileName={mediaMeta.fileName || msg.content || '未命名文件'}
                       size={mediaMeta.size}
-                      isMine={msg.isMine}
+                      isMine={!isLeftSide}
                       onNotify={showToast}
                       onError={showToast}
                     />
@@ -1126,7 +1239,7 @@ export const ChatWindow: React.FC = () => {
                       return (
                         <div
                           className={`px-3.5 py-2.5 rounded-[18px] text-[13.5px] leading-[1.55] whitespace-pre-wrap break-words select-text ${
-                            msg.isMine
+                            !isLeftSide
                               ? 'bg-[var(--wf-mine-bg)] text-[var(--wf-mine-text)]'
                               : 'bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]'
                           }`}
@@ -1134,7 +1247,7 @@ export const ChatWindow: React.FC = () => {
                           {renderTextWithMentions(
                             textBody,
                             activeConversation.convType === 'group',
-                            msg.isMine,
+                            !isLeftSide,
                           )}
                         </div>
                       );
@@ -1159,12 +1272,14 @@ export const ChatWindow: React.FC = () => {
                   ) : (
                     <>
                       <span>{formatMsgTime(msg.createdAt)}</span>
-                      {msg.isMine && msg.status === 'sending' && <span>发送中</span>}
+                      {msg.isMine && !msgBot && msg.status === 'sending' && <span>发送中</span>}
                       {msg.isMine &&
+                        !isBotConv(activeConversation.convId) &&
                         !isFileHelperConv(activeConversation.convId, currentUser.id) &&
                         activeConversation.convType === 'direct' &&
                         msg.status === 'sent' && <span>未读</span>}
                       {msg.isMine &&
+                        !isBotConv(activeConversation.convId) &&
                         !isFileHelperConv(activeConversation.convId, currentUser.id) &&
                         activeConversation.convType === 'direct' &&
                         msg.status === 'read' && (
@@ -1230,6 +1345,8 @@ export const ChatWindow: React.FC = () => {
               <GroupAvatar members={activeGroup.members} size="sm" />
             ) : isFileHelperConv(activeConversation.convId, currentUser.id) ? (
               <FileHelperAvatar size="sm" />
+            ) : isBotConv(activeConversation.convId) ? (
+              <BotAvatar color={activeBot?.avatarColor || activeConversation.avatarColor} size="sm" />
             ) : (
               <Avatar
                 name={activeConversation.title}
@@ -1241,8 +1358,13 @@ export const ChatWindow: React.FC = () => {
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="text-[15px] font-bold text-[var(--wf-text)] truncate">
-                  {activeConversation.title}
+                  {activeBot?.name || activeConversation.title}
                 </h2>
+                {isBotConv(activeConversation.convId) && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#EEF2FF] text-[#4F46E5] text-[10px] font-bold">
+                    AI
+                  </span>
+                )}
                 {activeGroup && (
                   <span className="text-[11px] text-[var(--wf-text-muted)]">
                     ({activeGroup.members.length})
@@ -1251,7 +1373,19 @@ export const ChatWindow: React.FC = () => {
               </div>
               <div className="text-[11px] text-[var(--wf-text-muted)] flex items-center gap-1.5">
                 {activeGroup ? (
-                  <span>群聊</span>
+                  botBusyConvIds.has(activeConversation.convId) ? (
+                    <span className="text-[#4F46E5] font-medium">AI 机器人正在回复...</span>
+                  ) : (
+                    <span>群聊</span>
+                  )
+                ) : isBotConv(activeConversation.convId) ? (
+                  botBusyConvIds.has(activeConversation.convId) ? (
+                    <span className="text-[#4F46E5] font-medium">正在思考或生成中...</span>
+                  ) : (
+                    <span>
+                      模型：{activeBot?.model || '未配置'} · 支持文本对话与 /画 生图
+                    </span>
+                  )
                 ) : isFileHelperConv(activeConversation.convId, currentUser.id) ? (
                   <span>可在多设备间互传文字、图片与文件</span>
                 ) : typingConvIds.has(activeConversation.convId) ? (
@@ -1268,14 +1402,39 @@ export const ChatWindow: React.FC = () => {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setDrawerOpen((v) => !v)}
-            title="聊天详情"
-            className="w-8 h-8 rounded-full hover:bg-[var(--wf-sidebar)] flex items-center justify-center text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] cursor-pointer transition-colors"
-          >
-            <MoreHorizontal className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {isBotConv(activeConversation.convId) && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const bid = extractBotId(activeConversation.convId);
+                    if (bid) void clearBotChatHistory(bid);
+                  }}
+                  className="px-2.5 py-1 rounded-full hover:bg-[var(--wf-sidebar)] text-[11px] text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] cursor-pointer"
+                >
+                  清空上下文
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openAiSettings(extractBotId(activeConversation.convId))
+                  }
+                  className="px-2.5 py-1 rounded-full hover:bg-[var(--wf-sidebar)] text-[11px] text-[var(--wf-accent)] font-medium cursor-pointer"
+                >
+                  配置
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setDrawerOpen((v) => !v)}
+              title="聊天详情"
+              className="w-8 h-8 rounded-full hover:bg-[var(--wf-sidebar)] flex items-center justify-center text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] cursor-pointer transition-colors"
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+          </div>
         </header>
 
         {/* Message Feed */}
@@ -1316,15 +1475,24 @@ export const ChatWindow: React.FC = () => {
                       : 'hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)]'
                   }`}
                 >
-                  <Avatar
-                    name={opt.isAll ? '@' : opt.nickname}
-                    color={opt.avatarColor}
-                    avatarMediaId={opt.avatarMediaId}
-                    size="xs"
-                  />
-                  <span className="truncate">
+                  {opt.isBot ? (
+                    <BotAvatar color={opt.avatarColor} size="xs" />
+                  ) : (
+                    <Avatar
+                      name={opt.isAll ? '@' : opt.nickname}
+                      color={opt.avatarColor}
+                      avatarMediaId={opt.avatarMediaId}
+                      size="xs"
+                    />
+                  )}
+                  <span className="truncate flex-1">
                     {opt.isAll ? '@所有人' : opt.nickname}
                   </span>
+                  {opt.isBot && (
+                    <span className="px-1 rounded bg-[#EEF2FF] text-[#4F46E5] text-[9px] font-bold shrink-0">
+                      AI
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -1462,7 +1630,11 @@ export const ChatWindow: React.FC = () => {
                 rows={2}
                 placeholder={
                   uploadingHint ||
-                  (pendingImages.length > 0
+                  (isBotConv(activeConversation.convId) && botImageMode
+                    ? '输入生图描述，Enter 立即调用 AI 生成图片...'
+                    : isBotConv(activeConversation.convId)
+                    ? '输入对话内容，或发送 /画 描述词 生成图片...'
+                    : pendingImages.length > 0
                     ? '可继续输入文字，Enter 一并发送图片...'
                     : '输入消息，Enter 发送，Shift+Enter 换行，支持粘贴图片预览后发送')
                 }
@@ -1516,116 +1688,143 @@ export const ChatWindow: React.FC = () => {
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={Boolean(uploadingHint)}
-                    onClick={() => imageInputRef.current?.click()}
-                    title="发送图片（支持 Ctrl+V 粘贴）"
-                    className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 disabled:opacity-50 flex items-center justify-center cursor-pointer"
-                  >
-                    <ImageIcon className="w-[18px] h-[18px]" />
-                  </button>
-                  <input
-                    ref={imageInputRef}
-                    type="file"
-                    accept="image/png,image/jpeg,image/gif,image/webp"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) void handleUploadImage(file);
-                      e.target.value = '';
-                    }}
-                  />
+                  {isBotConv(activeConversation.convId) && activeBot?.imageEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBotImageMode((v) => !v);
+                        focusTextarea();
+                      }}
+                      title="切换 AI 生图模式"
+                      className={`h-7 px-2.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                        botImageMode
+                          ? 'bg-[#EEF2FF] text-[#4F46E5] border border-[#C7D2FE]'
+                          : 'text-[var(--wf-text-muted)] hover:bg-black/5'
+                      }`}
+                    >
+                      <Wand2 className="w-3.5 h-3.5" />
+                      生图
+                    </button>
+                  )}
 
-                  <button
-                    type="button"
-                    disabled={Boolean(uploadingHint)}
-                    onClick={() => fileInputRef.current?.click()}
-                    title="发送文件（最大 25MB）"
-                    className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 disabled:opacity-50 flex items-center justify-center cursor-pointer"
-                  >
-                    <FolderOpen className="w-[17px] h-[17px]" />
-                  </button>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) void handleUploadAnyFile(file);
-                      e.target.value = '';
-                    }}
-                  />
+                  {!isBotConv(activeConversation.convId) && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={Boolean(uploadingHint)}
+                        onClick={() => imageInputRef.current?.click()}
+                        title="发送图片（支持 Ctrl+V 粘贴）"
+                        className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 disabled:opacity-50 flex items-center justify-center cursor-pointer"
+                      >
+                        <ImageIcon className="w-[18px] h-[18px]" />
+                      </button>
+                      <input
+                        ref={imageInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/gif,image/webp"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) void handleUploadImage(file);
+                          e.target.value = '';
+                        }}
+                      />
 
-                  <button
-                    type="button"
-                    onClick={() => void startVoiceRecording()}
-                    title="按点击录制语音消息"
-                    className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 flex items-center justify-center cursor-pointer"
-                  >
-                    <Mic className="w-[17px] h-[17px]" />
-                  </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(uploadingHint)}
+                        onClick={() => fileInputRef.current?.click()}
+                        title="发送文件（最大 25MB）"
+                        className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 disabled:opacity-50 flex items-center justify-center cursor-pointer"
+                      >
+                        <FolderOpen className="w-[17px] h-[17px]" />
+                      </button>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) void handleUploadAnyFile(file);
+                          e.target.value = '';
+                        }}
+                      />
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (
-                        activeConversation.convType !== 'direct' ||
-                        isFileHelperConv(activeConversation.convId, currentUser.id)
-                      ) {
-                        showToast('暂仅支持好友一对一语音通话');
-                        return;
-                      }
-                      void startCall(
-                        {
-                          id: activeConversation.targetId,
-                          nickname: activeConversation.title,
-                          avatarColor: activeConversation.avatarColor,
-                          avatarMediaId: friendAvatarMap.get(activeConversation.targetId),
-                        },
-                        'audio',
-                      );
-                    }}
-                    title="语音通话"
-                    className={`w-8 h-8 rounded-full flex items-center justify-center ${
-                      activeConversation.convType === 'direct' &&
-                      !isFileHelperConv(activeConversation.convId, currentUser.id)
-                        ? 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 cursor-pointer'
-                        : 'text-[var(--wf-text-faint)] hover:bg-black/5 cursor-not-allowed'
-                    }`}
-                  >
-                    <Phone className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (
-                        activeConversation.convType !== 'direct' ||
-                        isFileHelperConv(activeConversation.convId, currentUser.id)
-                      ) {
-                        showToast('暂仅支持好友一对一视频通话');
-                        return;
-                      }
-                      void startCall(
-                        {
-                          id: activeConversation.targetId,
-                          nickname: activeConversation.title,
-                          avatarColor: activeConversation.avatarColor,
-                          avatarMediaId: friendAvatarMap.get(activeConversation.targetId),
-                        },
-                        'video',
-                      );
-                    }}
-                    title="视频通话"
-                    className={`w-8 h-8 rounded-full flex items-center justify-center ${
-                      activeConversation.convType === 'direct' &&
-                      !isFileHelperConv(activeConversation.convId, currentUser.id)
-                        ? 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 cursor-pointer'
-                        : 'text-[var(--wf-text-faint)] hover:bg-black/5 cursor-not-allowed'
-                    }`}
-                  >
-                    <Video className="w-4 h-4" />
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => void startVoiceRecording()}
+                        title="按点击录制语音消息"
+                        className="w-8 h-8 rounded-full text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 flex items-center justify-center cursor-pointer"
+                      >
+                        <Mic className="w-[17px] h-[17px]" />
+                      </button>
+                    </>
+                  )}
+
+                  {!isBotConv(activeConversation.convId) && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            activeConversation.convType !== 'direct' ||
+                            isFileHelperConv(activeConversation.convId, currentUser.id)
+                          ) {
+                            showToast('暂仅支持好友一对一语音通话');
+                            return;
+                          }
+                          void startCall(
+                            {
+                              id: activeConversation.targetId,
+                              nickname: activeConversation.title,
+                              avatarColor: activeConversation.avatarColor,
+                              avatarMediaId: friendAvatarMap.get(activeConversation.targetId),
+                            },
+                            'audio',
+                          );
+                        }}
+                        title="语音通话"
+                        className={`w-8 h-8 rounded-full flex items-center justify-center ${
+                          activeConversation.convType === 'direct' &&
+                          !isFileHelperConv(activeConversation.convId, currentUser.id)
+                            ? 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 cursor-pointer'
+                            : 'text-[var(--wf-text-faint)] hover:bg-black/5 cursor-not-allowed'
+                        }`}
+                      >
+                        <Phone className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            activeConversation.convType !== 'direct' ||
+                            isFileHelperConv(activeConversation.convId, currentUser.id)
+                          ) {
+                            showToast('暂仅支持好友一对一视频通话');
+                            return;
+                          }
+                          void startCall(
+                            {
+                              id: activeConversation.targetId,
+                              nickname: activeConversation.title,
+                              avatarColor: activeConversation.avatarColor,
+                              avatarMediaId: friendAvatarMap.get(activeConversation.targetId),
+                            },
+                            'video',
+                          );
+                        }}
+                        title="视频通话"
+                        className={`w-8 h-8 rounded-full flex items-center justify-center ${
+                          activeConversation.convType === 'direct' &&
+                          !isFileHelperConv(activeConversation.convId, currentUser.id)
+                            ? 'text-[var(--wf-text-muted)] hover:text-[var(--wf-text)] hover:bg-black/5 cursor-pointer'
+                            : 'text-[var(--wf-text-faint)] hover:bg-black/5 cursor-not-allowed'
+                        }`}
+                      >
+                        <Video className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
                 </div>
 
                 <button

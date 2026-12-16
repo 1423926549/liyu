@@ -118,7 +118,7 @@ fn format_db_preview(msg_type: &str, content: &str) -> String {
         "voice" => "[语音]".to_string(),
         "file" => format!("[文件] {content}"),
         _ => {
-            let body = if content.starts_with("[liyu_quote:") {
+            let unbotted = if content.starts_with("[liyu_bot:") {
                 if let Some(idx) = content.find("]\n") {
                     &content[idx + 2..]
                 } else {
@@ -126,6 +126,15 @@ fn format_db_preview(msg_type: &str, content: &str) -> String {
                 }
             } else {
                 content
+            };
+            let body = if unbotted.starts_with("[liyu_quote:") {
+                if let Some(idx) = unbotted.find("]\n") {
+                    &unbotted[idx + 2..]
+                } else {
+                    unbotted
+                }
+            } else {
+                unbotted
             };
             if body.starts_with("[liyu_sticker:") && body.ends_with(']') {
                 "[表情包]".to_string()
@@ -1335,6 +1344,10 @@ mod tests {
         assert_eq!(
             format_db_preview("text", "[liyu_forward:{\"title\":\"test\",\"items\":[]}]"),
             "[聊天记录]"
+        );
+        assert_eq!(
+            format_db_preview("text", "[liyu_bot:{\"name\":\"Magpie\"}]\n你好"),
+            "你好"
         );
 
         mgr.delete_messages(&["c_1".into(), "c_2".into()]).unwrap();

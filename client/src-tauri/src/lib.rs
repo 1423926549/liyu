@@ -5,7 +5,9 @@ use db::{
     LocalContact, LocalConversation, LocalDbManager, LocalGroup, LocalMessage, SearchMessageHit,
     StorageStats,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -693,6 +695,76 @@ fn get_storage_stats(state: State<'_, LocalDbManager>) -> Result<StorageStats, S
     state.get_storage_stats()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiHttpRequest {
+    method: String,
+    url: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    body: Option<String>,
+    timeout_secs: Option<u64>,
+    response_base64: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiHttpResponse {
+    status: u16,
+    ok: bool,
+    content_type: String,
+    body: String,
+}
+
+#[tauri::command]
+async fn ai_http_request(req: AiHttpRequest) -> Result<AiHttpResponse, String> {
+    let method = reqwest::Method::from_bytes(req.method.trim().to_uppercase().as_bytes())
+        .map_err(|e| format!("无效的 HTTP 方法: {e}"))?;
+    let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(120).clamp(5, 300));
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+    let mut builder = client.request(method, &req.url);
+    for (k, v) in &req.headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    if let Some(body) = req.body {
+        builder = builder.body(body);
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("请求 AI 接口失败: {e}"))?;
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取 AI 响应失败: {e}"))?;
+
+    let body = if req.response_base64.unwrap_or(false) {
+        STANDARD.encode(&bytes)
+    } else {
+        String::from_utf8_lossy(&bytes).to_string()
+    };
+
+    Ok(AiHttpResponse {
+        status,
+        ok,
+        content_type,
+        body,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let tray_alert = TrayAlertState::default();
@@ -868,6 +940,7 @@ pub fn run() {
             list_groups,
             search_messages,
             get_storage_stats,
+            ai_http_request,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Liyu Tauri application");

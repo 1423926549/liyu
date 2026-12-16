@@ -12,11 +12,11 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { isFileHelperConv } from '../../../shared/protocol.ts';
+import { isBotConv, isFileHelperConv } from '../../../shared/protocol.ts';
 import { formatMessagePreview } from '../data/stickers.ts';
 import { localDb, type LocalConversation, type SearchMessageHit } from '../services/localDb.ts';
 import { getFriendDisplayName, useApp } from '../stores/AppContext.tsx';
-import { Avatar, FileHelperAvatar, GroupAvatar } from './Avatar.tsx';
+import { Avatar, BotAvatar, FileHelperAvatar, GroupAvatar } from './Avatar.tsx';
 
 interface ConversationListProps {
   onOpenAddFriend: () => void;
@@ -51,6 +51,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
     openDirectChat,
     onlineUserIds,
     typingConvIds,
+    botBusyConvIds,
     togglePinConversation,
     toggleMuteConversation,
     markConversationRead,
@@ -203,6 +204,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                   const isHelper = Boolean(
                     currentUser && isFileHelperConv(conv.convId, currentUser.id),
                   );
+                  const isBot = isBotConv(conv.convId);
                   return (
                     <button
                       key={conv.convId}
@@ -221,6 +223,8 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                         />
                       ) : isHelper ? (
                         <FileHelperAvatar size="sm" />
+                      ) : isBot ? (
+                        <BotAvatar color={conv.avatarColor} size="sm" />
                       ) : (
                         <Avatar
                           name={conv.title}
@@ -326,9 +330,14 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             const isHelper = Boolean(
               currentUser && isFileHelperConv(conv.convId, currentUser.id),
             );
+            const isBot = isBotConv(conv.convId);
             const isPeerOnline =
-              conv.convType === 'direct' && !isHelper && onlineUserIds.has(conv.targetId);
+              conv.convType === 'direct' &&
+              !isHelper &&
+              !isBot &&
+              onlineUserIds.has(conv.targetId);
             const isPeerTyping = typingConvIds.has(conv.convId);
+            const isBotBusy = botBusyConvIds.has(conv.convId);
 
             return (
               <button
@@ -353,6 +362,8 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                     <GroupAvatar members={grp?.members ?? []} />
                   ) : isHelper ? (
                     <FileHelperAvatar />
+                  ) : isBot ? (
+                    <BotAvatar color={conv.avatarColor} />
                   ) : (
                     <Avatar
                       name={conv.title}
@@ -374,6 +385,11 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                       <span className="text-[13px] font-semibold text-[var(--wf-text)] truncate">
                         {conv.title}
                       </span>
+                      {isBot && (
+                        <span className="px-1 py-0.2 rounded bg-[#EEF2FF] text-[#4F46E5] text-[9px] font-bold shrink-0">
+                          AI
+                        </span>
+                      )}
                       {conv.pinned && (
                         <Pin className="w-3 h-3 text-[var(--wf-accent)] shrink-0" />
                       )}
@@ -384,7 +400,11 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                   </div>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
                     <span className="text-[12px] text-[var(--wf-text-muted)] truncate">
-                      {isPeerTyping ? (
+                      {isBotBusy ? (
+                        <span className="text-[#4F46E5] font-medium">
+                          AI 正在回复...
+                        </span>
+                      ) : isPeerTyping ? (
                         <span className="text-[var(--wf-accent)] font-medium">
                           对方正在输入...
                         </span>
@@ -399,6 +419,8 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                             ? formatMessagePreview(conv.lastMsgPreview)
                             : isHelper
                             ? '可发文字、图片或文件给自己'
+                            : isBot
+                            ? '支持文本对话与 /画 生图'
                             : '点击开始聊天'}
                         </>
                       )}

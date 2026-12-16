@@ -305,3 +305,15 @@ export function makeFileHelperConvId(userId: string): string {
 export function isFileHelperConv(convId: string, userId: string): boolean {
   return convId === makeFileHelperConvId(userId);
 }
+
+export function makeBotConvId(botId: string): string {
+  return `bot:${botId}`;
+}
+
+export function isBotConv(convId: string): boolean {
+  return convId.startsWith('bot:');
+}
+
+export function extractBotId(convId: string): string | null {
+  return convId.startsWith('bot:') ? convId.slice(4) : null;
+}

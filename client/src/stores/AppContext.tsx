@@ -8,6 +8,7 @@ import React, {
   useState,
 } from 'react';
 import type {
+  ChatMessagePayload,
   FriendRequest,
   GroupInfo,
   UserProfile,
@@ -15,19 +16,34 @@ import type {
 import {
   FILE_HELPER_TITLE,
   MESSAGE_RECALL_WINDOW_MS,
+  extractBotId,
+  isBotConv,
   isFileHelperConv,
+  makeBotConvId,
   makeDirectConvId,
   makeFileHelperConvId,
   makeGroupConvId,
 } from '../../../shared/protocol.ts';
 import { listen } from '@tauri-apps/api/event';
 import {
+  encodeBotMessage,
   encodeForwardedBundle,
+  parseBotMessage,
   parseQuotedMessage,
   parseStickerMessage,
   type ForwardedMessageItem,
   type QuotedMessageRef,
 } from '../data/stickers.ts';
+import {
+  extractImageCommand,
+  loadAiBots,
+  matchBotMention,
+  requestAiChat,
+  requestAiImage,
+  saveAiBots,
+  type AiBotConfig,
+  type AiChatTurn,
+} from '../services/aiBots.ts';
 import { api, ApiError } from '../services/api.ts';
 import {
   isTauriRuntime,
@@ -127,6 +143,18 @@ interface AppContextValue {
   updateFriendRemark: (friendId: string, remark: string) => Promise<void>;
   deleteFriend: (friendId: string) => Promise<void>;
   openFileHelper: () => Promise<void>;
+  aiBots: AiBotConfig[];
+  botBusyConvIds: Set<string>;
+  aiSettingsOpen: boolean;
+  aiSettingsBotId: string | null;
+  openAiSettings: (botId?: string | null) => void;
+  closeAiSettings: () => void;
+  saveAiBot: (bot: AiBotConfig) => Promise<void>;
+  deleteAiBot: (botId: string) => Promise<void>;
+  toggleBotInGroup: (botId: string, groupId: string, enabled: boolean) => Promise<void>;
+  openBotChat: (botId: string) => Promise<void>;
+  clearBotChatHistory: (botId: string) => Promise<void>;
+  sendBotImageMessage: (prompt: string) => Promise<void>;
   refreshDirectory: () => Promise<void>;
   refreshStorageStats: () => Promise<void>;
   respondFriendRequest: (reqId: string, action: 'accept' | 'reject') => Promise<void>;
@@ -189,6 +217,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [recalledDrafts, setRecalledDrafts] = useState<Record<string, RecalledDraft>>({});
   const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
   const [typingConvIds, setTypingConvIds] = useState<Set<string>>(new Set());
+  const [aiBots, setAiBots] = useState<AiBotConfig[]>([]);
+  const [botBusyConvIds, setBotBusyConvIds] = useState<Set<string>>(new Set());
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  const [aiSettingsBotId, setAiSettingsBotId] = useState<string | null>(null);
 
   const tokenRef = useRef<string | null>(token);
   const currentUserRef = useRef<UserProfile | null>(currentUser);
@@ -196,10 +228,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeTabRef = useRef<NavTab>(activeTab);
   const friendsRef = useRef<UserProfile[]>(friends);
   const groupsRef = useRef<GroupInfo[]>(groups);
+  const aiBotsRef = useRef<AiBotConfig[]>(aiBots);
   const mutedConvIdsRef = useRef<Set<string>>(new Set());
   const typingTimersRef = useRef<Map<string, number>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
   const pendingRecallDraftsRef = useRef<Map<string, RecalledDraft>>(new Map());
+  const processedBotTriggerIdsRef = useRef<Set<string>>(new Set());
 
   tokenRef.current = token;
   currentUserRef.current = currentUser;
@@ -207,6 +241,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   activeTabRef.current = activeTab;
   friendsRef.current = friends;
   groupsRef.current = groups;
+  aiBotsRef.current = aiBots;
   mutedConvIdsRef.current = useMemo(
     () => new Set(conversations.filter((c) => c.muted).map((c) => c.convId)),
     [conversations],
@@ -323,6 +358,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           updatedAt: g.updatedAt,
         });
       }
+      for (const bot of aiBotsRef.current) {
+        if (!bot.enabled) continue;
+        await localDb.upsertConversation({
+          convId: makeBotConvId(bot.id),
+          convType: 'direct',
+          targetId: bot.id,
+          title: bot.name,
+          avatarColor: bot.avatarColor,
+          lastMsgPreview: '',
+          lastMsgTime: 0,
+          unreadCount: 0,
+          pinned: false,
+          updatedAt: 2,
+        });
+      }
     }
 
     await reloadLocalConversationsAndMessages();
@@ -341,6 +391,332 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     });
   }, []);
+
+  const setConvBotBusy = useCallback((convId: string, busy: boolean) => {
+    setBotBusyConvIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(convId);
+      else next.delete(convId);
+      return next;
+    });
+  }, []);
+
+  const buildBotHistory = useCallback(
+    async (convId: string, limitCount: number, excludeClientMsgId?: string): Promise<AiChatTurn[]> => {
+      const recent = await localDb.getMessages(convId, null, Math.max(4, limitCount * 2));
+      const turns: AiChatTurn[] = [];
+      for (const m of recent) {
+        if (m.msgType === 'system' || m.clientMsgId === excludeClientMsgId) continue;
+        const { bot: msgBot, body: unbotted } = parseBotMessage(m.content);
+        const { body } = parseQuotedMessage(unbotted);
+        const text =
+          m.msgType === 'image'
+            ? '[图片]'
+            : m.msgType === 'voice'
+            ? '[语音]'
+            : m.msgType === 'file'
+            ? `[文件] ${m.content}`
+            : body.trim();
+        if (!text) continue;
+        turns.push({
+          role: msgBot || (!m.isMine && isBotConv(convId)) ? 'assistant' : 'user',
+          content: text,
+        });
+      }
+      return turns.slice(-Math.max(1, limitCount));
+    },
+    [],
+  );
+
+  const runPrivateBotReply = useCallback(
+    async (bot: AiBotConfig, promptText: string, forceImage: boolean) => {
+      const me = currentUserRef.current;
+      const tk = tokenRef.current;
+      if (!me) return;
+      const convId = makeBotConvId(bot.id);
+      setConvBotBusy(convId, true);
+      try {
+        const imgCmd = forceImage ? promptText : extractImageCommand(promptText);
+        if (imgCmd) {
+          const gen = await requestAiImage(bot, imgCmd);
+          let uploadedMediaId: string | null = null;
+          let mediaMeta: Record<string, unknown> = {
+            mimeType: gen.mimeType,
+            size: gen.dataBase64.length,
+            fileName: gen.fileName,
+          };
+          if (tk) {
+            try {
+              const up = await api.uploadMedia(tk, {
+                dataBase64: gen.dataBase64,
+                mimeType: gen.mimeType,
+                fileName: gen.fileName,
+                kind: 'image',
+              });
+              uploadedMediaId = up.mediaId;
+              mediaMeta = {
+                mimeType: up.mimeType,
+                size: up.size,
+                fileName: up.fileName,
+              };
+            } catch {
+              mediaMeta = { ...mediaMeta, localDataUrl: gen.dataBase64 };
+            }
+          } else {
+            mediaMeta = { ...mediaMeta, localDataUrl: gen.dataBase64 };
+          }
+          await localDb.insertOrUpdateMessage(
+            {
+              clientMsgId: makeClientMsgId(),
+              serverMsgId: null,
+              convId,
+              convType: 'direct',
+              senderId: bot.id,
+              targetId: me.id,
+              msgType: 'image',
+              content: '[图片]',
+              mediaId: uploadedMediaId,
+              mediaMetaJson: JSON.stringify(mediaMeta),
+              status: 'sent',
+              createdAt: Date.now(),
+              isMine: false,
+            },
+            bot.name,
+            bot.avatarColor,
+            activeConvIdRef.current !== convId,
+          );
+          if (gen.revisedPrompt) {
+            await localDb.insertOrUpdateMessage(
+              {
+                clientMsgId: makeClientMsgId(),
+                serverMsgId: null,
+                convId,
+                convType: 'direct',
+                senderId: bot.id,
+                targetId: me.id,
+                msgType: 'text',
+                content: `提示词优化：${gen.revisedPrompt}`,
+                mediaId: null,
+                mediaMetaJson: null,
+                status: 'sent',
+                createdAt: Date.now() + 1,
+                isMine: false,
+              },
+              bot.name,
+              bot.avatarColor,
+              false,
+            );
+          }
+        } else {
+          const history = await buildBotHistory(convId, bot.contextMessages);
+          const reply = await requestAiChat(bot, history);
+          await localDb.insertOrUpdateMessage(
+            {
+              clientMsgId: makeClientMsgId(),
+              serverMsgId: null,
+              convId,
+              convType: 'direct',
+              senderId: bot.id,
+              targetId: me.id,
+              msgType: 'text',
+              content: reply,
+              mediaId: null,
+              mediaMetaJson: null,
+              status: 'sent',
+              createdAt: Date.now(),
+              isMine: false,
+            },
+            bot.name,
+            bot.avatarColor,
+            activeConvIdRef.current !== convId,
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'AI 响应失败';
+        await localDb.insertOrUpdateMessage(
+          {
+            clientMsgId: makeClientMsgId(),
+            serverMsgId: null,
+            convId,
+            convType: 'direct',
+            senderId: bot.id,
+            targetId: me.id,
+            msgType: 'text',
+            content: `调用失败：${msg}`,
+            mediaId: null,
+            mediaMetaJson: null,
+            status: 'sent',
+            createdAt: Date.now(),
+            isMine: false,
+          },
+          bot.name,
+          bot.avatarColor,
+          false,
+        );
+      } finally {
+        setConvBotBusy(convId, false);
+        await reloadLocalConversationsAndMessages();
+      }
+    },
+    [buildBotHistory, reloadLocalConversationsAndMessages, setConvBotBusy],
+  );
+
+  const runGroupBotReply = useCallback(
+    async (
+      groupId: string,
+      triggerMsgId: string,
+      triggerText: string,
+      triggerSenderName: string,
+    ) => {
+      const me = currentUserRef.current;
+      const tk = tokenRef.current;
+      if (!me) return;
+      if (processedBotTriggerIdsRef.current.has(triggerMsgId)) return;
+
+      const groupBots = aiBotsRef.current.filter(
+        (b) => b.enabled && b.enabledGroupIds.includes(groupId),
+      );
+      if (groupBots.length === 0) return;
+
+      const { body: plainText } = parseQuotedMessage(triggerText);
+      const matched = matchBotMention(plainText, groupBots);
+      if (!matched) return;
+
+      processedBotTriggerIdsRef.current.add(triggerMsgId);
+      const convId = makeGroupConvId(groupId);
+      const groupTitle = groupsRef.current.find((g) => g.id === groupId)?.name || '群聊';
+      const botMeta = {
+        botId: matched.bot.id,
+        name: matched.bot.name,
+        avatarColor: matched.bot.avatarColor,
+      };
+
+      setConvBotBusy(convId, true);
+      try {
+        const cleanPrompt = matched.prompt || '你好';
+        const imgCmd = extractImageCommand(cleanPrompt);
+        if (imgCmd) {
+          if (!tk) throw new Error('未登录，无法上传生成的图片到群聊');
+          const gen = await requestAiImage(matched.bot, imgCmd);
+          const up = await api.uploadMedia(tk, {
+            dataBase64: gen.dataBase64,
+            mimeType: gen.mimeType,
+            fileName: gen.fileName,
+            kind: 'image',
+          });
+          const replyMsgId = makeClientMsgId();
+          const now = Date.now();
+          const content = encodeBotMessage(botMeta, '[图片]');
+          const mediaMeta = {
+            mimeType: up.mimeType,
+            size: up.size,
+            fileName: up.fileName,
+          };
+          const sentOk = wsClient.sendMessage({
+            clientMsgId: replyMsgId,
+            convId,
+            convType: 'group',
+            targetId: groupId,
+            msgType: 'image',
+            content,
+            mediaId: up.mediaId,
+            mediaMeta,
+          });
+          await localDb.insertOrUpdateMessage(
+            {
+              clientMsgId: replyMsgId,
+              serverMsgId: null,
+              convId,
+              convType: 'group',
+              senderId: me.id,
+              targetId: groupId,
+              msgType: 'image',
+              content,
+              mediaId: up.mediaId,
+              mediaMetaJson: JSON.stringify(mediaMeta),
+              status: sentOk ? 'sending' : 'failed',
+              createdAt: now,
+              isMine: true,
+            },
+            groupTitle,
+            '#07C160',
+            false,
+          );
+        } else {
+          const history = await buildBotHistory(convId, matched.bot.contextMessages, triggerMsgId);
+          history.push({ role: 'user', content: `${triggerSenderName}: ${cleanPrompt}` });
+          const reply = await requestAiChat(matched.bot, history);
+          const replyMsgId = makeClientMsgId();
+          const now = Date.now();
+          const content = encodeBotMessage(botMeta, reply);
+          const sentOk = wsClient.sendMessage({
+            clientMsgId: replyMsgId,
+            convId,
+            convType: 'group',
+            targetId: groupId,
+            msgType: 'text',
+            content,
+          });
+          await localDb.insertOrUpdateMessage(
+            {
+              clientMsgId: replyMsgId,
+              serverMsgId: null,
+              convId,
+              convType: 'group',
+              senderId: me.id,
+              targetId: groupId,
+              msgType: 'text',
+              content,
+              mediaId: null,
+              mediaMetaJson: null,
+              status: sentOk ? 'sending' : 'failed',
+              createdAt: now,
+              isMine: true,
+            },
+            groupTitle,
+            '#07C160',
+            false,
+          );
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'AI 回复失败';
+        const replyMsgId = makeClientMsgId();
+        const content = encodeBotMessage(botMeta, `调用失败：${errMsg}`);
+        const sentOk = wsClient.sendMessage({
+          clientMsgId: replyMsgId,
+          convId,
+          convType: 'group',
+          targetId: groupId,
+          msgType: 'text',
+          content,
+        });
+        await localDb.insertOrUpdateMessage(
+          {
+            clientMsgId: replyMsgId,
+            serverMsgId: null,
+            convId,
+            convType: 'group',
+            senderId: me.id,
+            targetId: groupId,
+            msgType: 'text',
+            content,
+            mediaId: null,
+            mediaMetaJson: null,
+            status: sentOk ? 'sending' : 'failed',
+            createdAt: Date.now(),
+            isMine: true,
+          },
+          groupTitle,
+          '#07C160',
+          false,
+        );
+      } finally {
+        setConvBotBusy(convId, false);
+        await reloadLocalConversationsAndMessages();
+      }
+    },
+    [buildBotHistory, reloadLocalConversationsAndMessages, setConvBotBusy],
+  );
 
   const triggerSync = useCallback(async () => {
     const tk = tokenRef.current;
@@ -369,6 +745,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       onConvMessageArrived: (convId) => {
         clearTypingForConv(convId);
       },
+      onGroupTextMessageArrived: (grpMsg) => {
+        const grp = groupsRef.current.find((g) => g.id === grpMsg.targetId);
+        const friend = friendsRef.current.find((f) => f.id === grpMsg.senderId);
+        const member = grp?.members.find((m) => m.userId === grpMsg.senderId);
+        const senderName =
+          (friend ? getFriendDisplayName(friend) : undefined) ||
+          member?.nickname ||
+          '群成员';
+        void runGroupBotReply(
+          grpMsg.targetId,
+          grpMsg.clientMsgId,
+          grpMsg.content,
+          senderName,
+        );
+      },
       onIncomingDirectMessage: (convId, senderId, createdAt) => {
         wsClient.sendMarkRead(convId, senderId, createdAt);
       },
@@ -394,6 +785,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const bootstrapSession = useCallback(
     async (tk: string, user: UserProfile) => {
       await localDb.openUserDb(user.id);
+      const loadedBots = loadAiBots(user.id);
+      aiBotsRef.current = loadedBots;
+      setAiBots(loadedBots);
       try {
         await refreshDirectory();
       } catch {
@@ -440,6 +834,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               updatedAt: g.updatedAt,
             })),
           );
+        }
+        for (const bot of loadedBots) {
+          if (!bot.enabled) continue;
+          await localDb.upsertConversation({
+            convId: makeBotConvId(bot.id),
+            convType: 'direct',
+            targetId: bot.id,
+            title: bot.name,
+            avatarColor: bot.avatarColor,
+            lastMsgPreview: '',
+            lastMsgTime: 0,
+            unreadCount: 0,
+            pinned: false,
+            updatedAt: 2,
+          });
         }
         await reloadLocalConversationsAndMessages();
       }
@@ -598,6 +1007,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     typingTimersRef.current.clear();
     setTypingConvIds(new Set());
+    aiBotsRef.current = [];
+    setAiBots([]);
+    setBotBusyConvIds(new Set());
+    setAiSettingsOpen(false);
+    setAiSettingsBotId(null);
+    processedBotTriggerIdsRef.current.clear();
   }, []);
 
   const selectConversation = useCallback(
@@ -614,6 +1029,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (
         conv &&
         conv.convType === 'direct' &&
+        !isBotConv(convId) &&
         !isFileHelperConv(convId, currentUserRef.current?.id || '') &&
         msgs.length > 0
       ) {
@@ -686,6 +1102,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const clientMsgId = makeClientMsgId();
       const now = Date.now();
+
+      if (isBotConv(conv.convId)) {
+        const botId = extractBotId(conv.convId);
+        const bot = aiBotsRef.current.find((b) => b.id === botId);
+        await localDb.insertOrUpdateMessage(
+          {
+            clientMsgId,
+            serverMsgId: null,
+            convId: conv.convId,
+            convType: 'direct',
+            senderId: me.id,
+            targetId: conv.targetId,
+            msgType: 'text',
+            content: trimmed,
+            mediaId: null,
+            mediaMetaJson: null,
+            status: 'sent',
+            createdAt: now,
+            isMine: true,
+          },
+          conv.title,
+          conv.avatarColor,
+          false,
+        );
+        await reloadLocalConversationsAndMessages();
+        if (!bot) {
+          showToast('该 AI 机器人未配置或已被删除');
+          return;
+        }
+        const { body } = parseQuotedMessage(trimmed);
+        void runPrivateBotReply(bot, body, false);
+        return;
+      }
+
       const sentOk = wsClient.sendMessage({
         clientMsgId,
         convId: conv.convId,
@@ -720,8 +1170,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         showToast('网络未连接，消息发送失败，可点击重发');
       }
       await reloadLocalConversationsAndMessages();
+
+      if (conv.convType === 'group') {
+        void runGroupBotReply(conv.targetId, clientMsgId, trimmed, me.nickname);
+      }
     },
-    [activeConversation, reloadLocalConversationsAndMessages, showToast],
+    [
+      activeConversation,
+      reloadLocalConversationsAndMessages,
+      runGroupBotReply,
+      runPrivateBotReply,
+      showToast,
+    ],
   );
 
   const sendImageMessage = useCallback(
@@ -1411,6 +1871,170 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await selectConversation(convId);
   }, [selectConversation]);
 
+  const openAiSettings = useCallback((botId?: string | null) => {
+    setAiSettingsBotId(botId ?? null);
+    setAiSettingsOpen(true);
+  }, []);
+
+  const closeAiSettings = useCallback(() => {
+    setAiSettingsOpen(false);
+    setAiSettingsBotId(null);
+  }, []);
+
+  const saveAiBot = useCallback(
+    async (bot: AiBotConfig) => {
+      const me = currentUserRef.current;
+      if (!me) return;
+      const prev = aiBotsRef.current;
+      const idx = prev.findIndex((b) => b.id === bot.id);
+      const next =
+        idx >= 0 ? prev.map((b, i) => (i === idx ? bot : b)) : [...prev, bot];
+      aiBotsRef.current = next;
+      setAiBots(next);
+      saveAiBots(me.id, next);
+
+      if (bot.enabled) {
+        await localDb.upsertConversation({
+          convId: makeBotConvId(bot.id),
+          convType: 'direct',
+          targetId: bot.id,
+          title: bot.name,
+          avatarColor: bot.avatarColor,
+          lastMsgPreview: '',
+          lastMsgTime: 0,
+          unreadCount: 0,
+          pinned: false,
+          updatedAt: Date.now(),
+        });
+      }
+      await reloadLocalConversationsAndMessages();
+    },
+    [reloadLocalConversationsAndMessages],
+  );
+
+  const deleteAiBot = useCallback(
+    async (botId: string) => {
+      const me = currentUserRef.current;
+      if (!me) return;
+      const next = aiBotsRef.current.filter((b) => b.id !== botId);
+      aiBotsRef.current = next;
+      setAiBots(next);
+      saveAiBots(me.id, next);
+
+      const convId = makeBotConvId(botId);
+      await localDb.deleteConversation(convId);
+      if (activeConvIdRef.current === convId) {
+        setActiveConvId(null);
+        activeConvIdRef.current = null;
+        setMessages([]);
+      }
+      await reloadLocalConversationsAndMessages();
+      showToast('已删除 AI 机器人');
+    },
+    [reloadLocalConversationsAndMessages, showToast],
+  );
+
+  const toggleBotInGroup = useCallback(
+    async (botId: string, groupId: string, enabled: boolean) => {
+      const target = aiBotsRef.current.find((b) => b.id === botId);
+      if (!target) return;
+      const groupSet = new Set(target.enabledGroupIds);
+      if (enabled) groupSet.add(groupId);
+      else groupSet.delete(groupId);
+      await saveAiBot({ ...target, enabledGroupIds: Array.from(groupSet) });
+      showToast(
+        enabled ? `已将「${target.name}」接入本群` : `已从本群移除「${target.name}」`,
+      );
+    },
+    [saveAiBot, showToast],
+  );
+
+  const openBotChat = useCallback(
+    async (botId: string) => {
+      const bot = aiBotsRef.current.find((b) => b.id === botId);
+      if (!bot) return;
+      const convId = makeBotConvId(bot.id);
+      await localDb.upsertConversation({
+        convId,
+        convType: 'direct',
+        targetId: bot.id,
+        title: bot.name,
+        avatarColor: bot.avatarColor,
+        lastMsgPreview: '',
+        lastMsgTime: 0,
+        unreadCount: 0,
+        pinned: false,
+        updatedAt: Date.now(),
+      });
+      setActiveTab('chats');
+      await selectConversation(convId);
+    },
+    [selectConversation],
+  );
+
+  const clearBotChatHistory = useCallback(
+    async (botId: string) => {
+      const bot = aiBotsRef.current.find((b) => b.id === botId);
+      const convId = makeBotConvId(botId);
+      await localDb.deleteConversation(convId);
+      if (bot && bot.enabled) {
+        await localDb.upsertConversation({
+          convId,
+          convType: 'direct',
+          targetId: bot.id,
+          title: bot.name,
+          avatarColor: bot.avatarColor,
+          lastMsgPreview: '',
+          lastMsgTime: 0,
+          unreadCount: 0,
+          pinned: false,
+          updatedAt: Date.now(),
+        });
+      }
+      await reloadLocalConversationsAndMessages();
+      showToast('已清空 AI 对话记录');
+    },
+    [reloadLocalConversationsAndMessages, showToast],
+  );
+
+  const sendBotImageMessage = useCallback(
+    async (prompt: string) => {
+      const me = currentUserRef.current;
+      const conv = activeConversation;
+      const trimmed = prompt.trim();
+      if (!me || !conv || !trimmed || !isBotConv(conv.convId)) return;
+      const botId = extractBotId(conv.convId);
+      const bot = aiBotsRef.current.find((b) => b.id === botId);
+      if (!bot) {
+        showToast('该 AI 机器人未配置或已被删除');
+        return;
+      }
+      await localDb.insertOrUpdateMessage(
+        {
+          clientMsgId: makeClientMsgId(),
+          serverMsgId: null,
+          convId: conv.convId,
+          convType: 'direct',
+          senderId: me.id,
+          targetId: conv.targetId,
+          msgType: 'text',
+          content: `/画 ${trimmed}`,
+          mediaId: null,
+          mediaMetaJson: null,
+          status: 'sent',
+          createdAt: Date.now(),
+          isMine: true,
+        },
+        conv.title,
+        conv.avatarColor,
+        false,
+      );
+      await reloadLocalConversationsAndMessages();
+      void runPrivateBotReply(bot, trimmed, true);
+    },
+    [activeConversation, reloadLocalConversationsAndMessages, runPrivateBotReply, showToast],
+  );
+
   const value: AppContextValue = {
     token,
     currentUser,
@@ -1459,6 +2083,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     updateFriendRemark,
     deleteFriend,
     openFileHelper,
+    aiBots,
+    botBusyConvIds,
+    aiSettingsOpen,
+    aiSettingsBotId,
+    openAiSettings,
+    closeAiSettings,
+    saveAiBot,
+    deleteAiBot,
+    toggleBotInGroup,
+    openBotChat,
+    clearBotChatHistory,
+    sendBotImageMessage,
     refreshDirectory,
     refreshStorageStats,
     respondFriendRequest,

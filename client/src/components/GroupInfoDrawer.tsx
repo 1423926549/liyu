@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BellOff, Check, Edit3, Pin, Plus, Trash2, X } from 'lucide-react';
-import { isFileHelperConv, type GroupInfo } from '../../../shared/protocol.ts';
+import { BellOff, Bot, Check, Edit3, Pin, Plus, Trash2, X } from 'lucide-react';
+import { extractBotId, isBotConv, isFileHelperConv, type GroupInfo } from '../../../shared/protocol.ts';
 import { api } from '../services/api.ts';
 import type { LocalConversation } from '../services/localDb.ts';
 import { getFriendDisplayName, useApp } from '../stores/AppContext.tsx';
-import { Avatar, FileHelperAvatar } from './Avatar.tsx';
+import { Avatar, BotAvatar, FileHelperAvatar } from './Avatar.tsx';
 
 interface GroupInfoDrawerProps {
   conversation: LocalConversation;
@@ -22,6 +22,10 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
     currentUser,
     friends,
     onlineUserIds,
+    aiBots,
+    toggleBotInGroup,
+    openAiSettings,
+    clearBotChatHistory,
     refreshDirectory,
     togglePinConversation,
     toggleMuteConversation,
@@ -41,10 +45,16 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
   const isHelper = Boolean(
     currentUser && isFileHelperConv(conversation.convId, currentUser.id),
   );
+  const isBot = isBotConv(conversation.convId);
+  const botId = extractBotId(conversation.convId);
+  const activeBot = useMemo(
+    () => (isBot && botId ? aiBots.find((b) => b.id === botId) ?? null : null),
+    [isBot, botId, aiBots],
+  );
   const directFriend = useMemo(() => {
-    if (group || isHelper) return null;
+    if (group || isHelper || isBot) return null;
     return friends.find((f) => f.id === conversation.targetId) ?? null;
-  }, [group, isHelper, friends, conversation.targetId]);
+  }, [group, isHelper, isBot, friends, conversation.targetId]);
 
   useEffect(() => {
     setEditingRemark(false);
@@ -229,7 +239,116 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                 </div>
               )}
             </div>
+
+            <div className="pt-3 border-t border-[var(--wf-border)] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-[var(--wf-text-muted)] inline-flex items-center gap-1">
+                  <Bot className="w-3.5 h-3.5 text-[#4F46E5]" />
+                  群 AI 机器人
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    openAiSettings();
+                  }}
+                  className="text-[11px] text-[var(--wf-accent)] hover:underline cursor-pointer"
+                >
+                  管理配置
+                </button>
+              </div>
+              {aiBots.filter((b) => b.enabled).length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    openAiSettings();
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-dashed border-[var(--wf-border)] hover:border-[var(--wf-accent)] text-[11px] text-[var(--wf-text-muted)] text-left cursor-pointer"
+                >
+                  暂未配置机器人，点击添加 Magpie / OpenAI 机器人接入群聊
+                </button>
+              ) : (
+                <div className="space-y-1.5">
+                  {aiBots
+                    .filter((b) => b.enabled)
+                    .map((bot) => {
+                      const joined = bot.enabledGroupIds.includes(group.id);
+                      return (
+                        <button
+                          key={bot.id}
+                          type="button"
+                          onClick={() =>
+                            void toggleBotInGroup(bot.id, group.id, !joined)
+                          }
+                          className="w-full bg-white px-2.5 py-2 rounded-xl border border-[var(--wf-border)] flex items-center justify-between gap-2 text-xs hover:bg-white/80 cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <BotAvatar color={bot.avatarColor} size="xs" />
+                            <span className="truncate font-medium text-[var(--wf-text)]">
+                              {bot.name}
+                            </span>
+                          </div>
+                          <span
+                            className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+                              joined
+                                ? 'bg-[var(--wf-accent)] justify-end'
+                                : 'bg-[#CBD5E1] justify-start'
+                            }`}
+                          >
+                            <span className="w-3.5 h-3.5 rounded-full bg-white shadow-sm" />
+                          </span>
+                        </button>
+                      );
+                    })}
+                  <p className="text-[10px] text-[var(--wf-text-faint)] leading-relaxed">
+                    在群里发送 <code className="px-1 bg-white rounded">@机器人名 问题</code> 或{' '}
+                    <code className="px-1 bg-white rounded">@机器人名 /画 描述</code> 即可触发回复。
+                  </p>
+                </div>
+              )}
+            </div>
           </>
+        ) : isBot ? (
+          <div className="space-y-3">
+            <div className="flex items-center gap-3 bg-white p-3 rounded-xl border border-[var(--wf-border)]">
+              <BotAvatar color={conversation.avatarColor} />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-sm font-semibold text-[var(--wf-text)] truncate">
+                    {activeBot?.name || conversation.title}
+                  </span>
+                  <span className="px-1 rounded bg-[#EEF2FF] text-[#4F46E5] text-[9px] font-bold">
+                    AI
+                  </span>
+                </div>
+                <div className="text-xs text-[var(--wf-text-muted)] truncate">
+                  {activeBot ? `模型：${activeBot.model || '未设置'}` : '机器人未配置'}
+                </div>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  openAiSettings(botId);
+                }}
+                className="flex-1 py-2 rounded-xl bg-white border border-[var(--wf-border)] hover:bg-white/80 text-xs font-medium text-[var(--wf-text)] cursor-pointer"
+              >
+                编辑配置
+              </button>
+              {botId && (
+                <button
+                  type="button"
+                  onClick={() => void clearBotChatHistory(botId)}
+                  className="flex-1 py-2 rounded-xl bg-white border border-[var(--wf-border)] hover:bg-[#FEF2F2] text-xs font-medium text-[#DC2626] cursor-pointer"
+                >
+                  清空上下文
+                </button>
+              )}
+            </div>
+          </div>
         ) : isHelper ? (
           <div className="flex items-center gap-3 bg-white p-3 rounded-xl border border-[var(--wf-border)]">
             <FileHelperAvatar />
@@ -368,7 +487,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
           </button>
         </div>
 
-        {!isHelper && (
+        {!isHelper && !isBot && (
           <div className="pt-2 space-y-2">
             <button
               type="button"

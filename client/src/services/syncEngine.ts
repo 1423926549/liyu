@@ -9,7 +9,7 @@ import type {
   UserProfile,
 } from '../../../shared/protocol.ts';
 import { FILE_HELPER_TITLE, isFileHelperConv, makeGroupConvId } from '../../../shared/protocol.ts';
-import { formatMessagePreview, parseQuotedMessage } from '../data/stickers.ts';
+import { formatMessagePreview, parseBotMessage, parseQuotedMessage } from '../data/stickers.ts';
 import { api } from './api.ts';
 import { localDb } from './localDb.ts';
 
@@ -34,6 +34,7 @@ export interface SyncContext {
   onPeerReadReceipt?: (convId: string, upToTs: number) => void;
   onIncomingDirectMessage?: (convId: string, senderId: string, createdAt: number) => void;
   onConvMessageArrived?: (convId: string) => void;
+  onGroupTextMessageArrived?: (msg: ChatMessagePayload) => void;
   onNewMessagesBatch?: (items: NewMessageNotice[]) => void;
   onNewFriendRequest?: (info: { fromNickname: string; greeting: string }) => void;
   onMomentUpdated?: () => void;
@@ -64,6 +65,7 @@ class SyncEngine {
       let hasChanges = false;
       const incomingNotices: Array<NewMessageNotice & { clientMsgId: string }> = [];
       const recalledClientIds = new Set<string>();
+      const groupTextTriggers: ChatMessagePayload[] = [];
       const incomingFriendRequests: Array<{ fromNickname: string; greeting: string }> = [];
       const windowActive = ctx.isWindowActive ? await ctx.isWindowActive() : true;
 
@@ -151,14 +153,20 @@ class SyncEngine {
 
               if (!isMine && !isSystem) {
                 ctx.onConvMessageArrived?.(p.convId);
-                if (p.convType === 'group' && !isViewingConv && p.msgType === 'text') {
-                  const { body } = parseQuotedMessage(p.content);
-                  const nick = ctx.currentUserNickname.trim();
-                  if (
-                    body.includes('@所有人') ||
-                    (nick && (body.includes(`@${nick}`) || body.includes(`@${nick} `)))
-                  ) {
-                    await localDb.setConversationMention(p.convId, true);
+                if (p.convType === 'group' && p.msgType === 'text') {
+                  const { bot, body: unbotted } = parseBotMessage(p.content);
+                  if (!isViewingConv) {
+                    const { body } = parseQuotedMessage(unbotted);
+                    const nick = ctx.currentUserNickname.trim();
+                    if (
+                      body.includes('@所有人') ||
+                      (nick && (body.includes(`@${nick}`) || body.includes(`@${nick} `)))
+                    ) {
+                      await localDb.setConversationMention(p.convId, true);
+                    }
+                  }
+                  if (!bot && Date.now() - p.createdAt < 120_000) {
+                    groupTextTriggers.push(p);
                   }
                 }
                 if (!ctx.isConvMuted?.(p.convId)) {
@@ -251,6 +259,11 @@ class SyncEngine {
       }
       for (const reqInfo of incomingFriendRequests) {
         ctx.onNewFriendRequest?.(reqInfo);
+      }
+      for (const grpMsg of groupTextTriggers) {
+        if (!recalledClientIds.has(grpMsg.clientMsgId)) {
+          ctx.onGroupTextMessageArrived?.(grpMsg);
+        }
       }
     } finally {
       this.running = false;

@@ -205,12 +205,60 @@ export function parseForwardedBundle(content: string): ForwardedBundle | null {
   return null;
 }
 
+export interface BotMessageMeta {
+  botId?: string;
+  name: string;
+  avatarColor?: string;
+}
+
+const BOT_PREFIX = '[liyu_bot:';
+
+export function encodeBotMessage(meta: BotMessageMeta, body: string): string {
+  return `${BOT_PREFIX}${JSON.stringify(meta)}]\n${body}`;
+}
+
+export function parseBotMessage(content: string): {
+  bot: BotMessageMeta | null;
+  body: string;
+} {
+  if (!content.startsWith(BOT_PREFIX)) {
+    return { bot: null, body: content };
+  }
+  const nlIdx = content.indexOf(']\n');
+  if (nlIdx === -1) {
+    return { bot: null, body: content };
+  }
+  const jsonPart = content.slice(BOT_PREFIX.length, nlIdx);
+  const body = content.slice(nlIdx + 2);
+  try {
+    const parsed = JSON.parse(jsonPart) as Partial<BotMessageMeta>;
+    if (typeof parsed.name === 'string' && parsed.name.trim()) {
+      return {
+        bot: {
+          botId: typeof parsed.botId === 'string' ? parsed.botId : undefined,
+          name: parsed.name.trim(),
+          avatarColor:
+            typeof parsed.avatarColor === 'string' ? parsed.avatarColor : undefined,
+        },
+        body,
+      };
+    }
+  } catch {
+    // ignore malformed bot meta
+  }
+  return { bot: null, body: content };
+}
+
 export function formatMessagePreview(content: string): string {
-  const { body } = parseQuotedMessage(content);
+  const { bot, body: unbotted } = parseBotMessage(content);
+  const { body } = parseQuotedMessage(unbotted);
   const sticker = parseStickerMessage(body);
-  if (sticker) return `[表情包 · ${sticker.label}]`;
-  if (parseForwardedBundle(body)) return '[聊天记录]';
-  return body;
+  const preview = sticker
+    ? `[表情包 · ${sticker.label}]`
+    : parseForwardedBundle(body)
+    ? '[聊天记录]'
+    : body;
+  return bot ? `${bot.name}: ${preview}` : preview;
 }
 
 export interface CustomSticker {

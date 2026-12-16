@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bell,
+  Bot,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -47,7 +48,7 @@ interface AppSettingsModalProps {
 }
 
 export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) => {
-  const { currentUser, logout, showToast } = useApp();
+  const { currentUser, aiBots, openAiSettings, logout, showToast } = useApp();
 
   const [chatDataDir, setChatDataDir] = useState('');
   const [fileStorageDir, setFileStorageDir] = useState('');
@@ -317,6 +318,31 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({ onClose }) =
                   点击右上角关闭按钮将最小化到系统托盘并保持后台在线；右键点击托盘图标可彻底退出。
                 </p>
               )}
+            </div>
+
+            {/* AI Bots */}
+            <div className="pt-4 border-t border-[var(--wf-border)] flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold text-[var(--wf-text)] inline-flex items-center gap-1.5">
+                  <Bot className="w-3.5 h-3.5 text-[#6366F1]" />
+                  AI 机器人与本地模型（Magpie / OpenAI）
+                </div>
+                <div className="text-[11px] text-[var(--wf-text-muted)] mt-0.5">
+                  {aiBots.length > 0
+                    ? `已配置 ${aiBots.length} 个机器人，支持文本对话、生图与接入群聊`
+                    : '自定义接口地址、模型、生图参数及群聊自动回复'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  openAiSettings();
+                }}
+                className="h-8 px-3 rounded-xl border border-[var(--wf-border)] bg-white hover:bg-[var(--wf-sidebar)] text-[var(--wf-text)] text-xs font-medium cursor-pointer shrink-0"
+              >
+                管理配置
+              </button>
             </div>
 
             {/* Software update */}

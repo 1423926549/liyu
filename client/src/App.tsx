@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { AppProvider, useApp } from './stores/AppContext.tsx';
 import { CallProvider } from './stores/CallContext.tsx';
 import { AddFriendModal } from './components/AddFriendModal.tsx';
+import { AiBotSettingsModal } from './components/AiBotSettingsModal.tsx';
 import { AppSettingsModal } from './components/AppSettingsModal.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { CallOverlay } from './components/CallOverlay.tsx';
@@ -15,7 +16,7 @@ import { ProfileSettingsModal } from './components/ProfileSettingsModal.tsx';
 import { SidebarNav } from './components/SidebarNav.tsx';
 
 const DesktopShell: React.FC = () => {
-  const { currentUser, activeTab, toast } = useApp();
+  const { currentUser, activeTab, toast, aiSettingsOpen } = useApp();
   const [addFriendOpen, setAddFriendOpen] = useState(false);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -72,6 +73,7 @@ const DesktopShell: React.FC = () => {
       {settingsOpen && (
         <AppSettingsModal onClose={() => setSettingsOpen(false)} />
       )}
+      {aiSettingsOpen && <AiBotSettingsModal />}
 
       <CallOverlay />
 

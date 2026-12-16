@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { FolderSync } from 'lucide-react';
+import { Bot, FolderSync } from 'lucide-react';
 import type { GroupMemberInfo } from '../../../shared/protocol.ts';
 import { getMediaUrl } from '../services/api.ts';
 import { useApp } from '../stores/AppContext.tsx';
@@ -127,6 +127,29 @@ export const FileHelperAvatar: React.FC<{ size?: 'sm' | 'md' | 'lg' }> = ({
       title="文件传输助手"
     >
       <FolderSync className={iconClass} />
+    </div>
+  );
+};
+
+export const BotAvatar: React.FC<{
+  color?: string;
+  size?: 'xs' | 'sm' | 'md' | 'lg';
+}> = ({ color = '#6366F1', size = 'md' }) => {
+  const iconClass =
+    size === 'lg'
+      ? 'w-7 h-7'
+      : size === 'sm'
+      ? 'w-4 h-4'
+      : size === 'xs'
+      ? 'w-3.5 h-3.5'
+      : 'w-5 h-5';
+  return (
+    <div
+      className={`${SIZE_CLASS[size]} flex items-center justify-center shrink-0 select-none text-white`}
+      style={{ backgroundColor: color || '#6366F1' }}
+      title="AI 机器人"
+    >
+      <Bot className={iconClass} />
     </div>
   );
 };
