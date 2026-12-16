@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCheck,
@@ -168,7 +168,14 @@ export const ChatWindow: React.FC = () => {
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
 
+  const [pendingNewMsgCount, setPendingNewMsgCount] = useState(0);
+
   const listEndRef = useRef<HTMLDivElement | null>(null);
+  const messageListRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const prevConvIdRef = useRef<string | null>(null);
+  const prevMsgCountRef = useRef(0);
+  const prevLastMsgIdRef = useRef<string | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -288,9 +295,53 @@ export const ChatWindow: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const scrollFeedToBottom = useCallback((smooth = false) => {
+    const el = messageListRef.current;
+    if (el && !smooth) {
+      el.scrollTop = el.scrollHeight;
+    }
+    listEndRef.current?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
+  }, []);
+
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ behavior: 'auto' });
-  }, [messages.length, activeConversation?.convId]);
+    const convId = activeConversation?.convId ?? null;
+    const lastMsg = messages[messages.length - 1] ?? null;
+    const lastMsgId = lastMsg?.clientMsgId ?? null;
+
+    if (prevConvIdRef.current !== convId) {
+      prevConvIdRef.current = convId;
+      prevMsgCountRef.current = messages.length;
+      prevLastMsgIdRef.current = lastMsgId;
+      isNearBottomRef.current = true;
+      setPendingNewMsgCount(0);
+      scrollFeedToBottom(false);
+      window.requestAnimationFrame(() => scrollFeedToBottom(false));
+      return;
+    }
+
+    if (lastMsgId && lastMsgId !== prevLastMsgIdRef.current) {
+      const prevIdx = prevLastMsgIdRef.current
+        ? messages.findIndex((m) => m.clientMsgId === prevLastMsgIdRef.current)
+        : -1;
+      const addedCount =
+        prevIdx >= 0
+          ? messages.length - 1 - prevIdx
+          : Math.max(1, messages.length - prevMsgCountRef.current);
+      const isMyHumanSend = Boolean(
+        lastMsg && lastMsg.isMine && !parseBotMessage(lastMsg.content).bot,
+      );
+      if (isMyHumanSend || isNearBottomRef.current) {
+        isNearBottomRef.current = true;
+        setPendingNewMsgCount(0);
+        scrollFeedToBottom(false);
+        window.requestAnimationFrame(() => scrollFeedToBottom(false));
+      } else if (addedCount > 0) {
+        setPendingNewMsgCount((c) => c + addedCount);
+      }
+    }
+    prevMsgCountRef.current = messages.length;
+    prevLastMsgIdRef.current = lastMsgId;
+  }, [messages, activeConversation?.convId, scrollFeedToBottom]);
 
   useEffect(() => {
     if (!quotedMsg?.clientMsgId) return;
@@ -1172,6 +1223,11 @@ export const ChatWindow: React.FC = () => {
                       <img
                         src={imgUrl}
                         alt="图片消息"
+                        onLoad={() => {
+                          if (isNearBottomRef.current) {
+                            scrollFeedToBottom(false);
+                          }
+                        }}
                         className="max-w-[240px] max-h-[240px] object-cover block"
                       />
                     </div>
@@ -1240,7 +1296,10 @@ export const ChatWindow: React.FC = () => {
                       if (isBotBubble && isLeftSide) {
                         return (
                           <div className="px-4 py-3 rounded-[18px] bg-[var(--wf-peer-bg)] text-[var(--wf-peer-text)]">
-                            <MarkdownMessage content={textBody} />
+                            <MarkdownMessage
+                              content={textBody}
+                              highlightMentions={activeConversation.convType === 'group'}
+                            />
                           </div>
                         );
                       }
@@ -1451,9 +1510,16 @@ export const ChatWindow: React.FC = () => {
 
         {/* Message Feed */}
         <div
+          ref={messageListRef}
           className="flex-1 overflow-y-auto px-7 py-4"
-          onScroll={() => {
+          onScroll={(e) => {
             if (contextMenu) setContextMenu(null);
+            const el = e.currentTarget;
+            const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 140;
+            isNearBottomRef.current = nearBottom;
+            if (nearBottom && pendingNewMsgCount > 0) {
+              setPendingNewMsgCount(0);
+            }
           }}
         >
           {messages.length === 0 ? (
@@ -1468,6 +1534,19 @@ export const ChatWindow: React.FC = () => {
 
         {/* Minimal Pill Composer or Multi-Select Action Bar */}
         <div className="px-6 pb-5 pt-2 shrink-0 bg-[var(--wf-canvas)] relative">
+          {pendingNewMsgCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                isNearBottomRef.current = true;
+                setPendingNewMsgCount(0);
+                scrollFeedToBottom(true);
+              }}
+              className="absolute right-7 bottom-full mb-2.5 z-20 px-3 py-1.5 rounded-full bg-white border border-[var(--wf-border)] shadow-[0_6px_20px_rgba(15,23,42,0.12)] text-xs font-medium text-[var(--wf-accent)] hover:bg-[var(--wf-sidebar)] flex items-center gap-1 cursor-pointer"
+            >
+              <span>↓ {pendingNewMsgCount} 条新消息</span>
+            </button>
+          )}
           {mentionState && mentionOptions.length > 0 && !multiSelectMode && !recording && (
             <div className="absolute left-6 bottom-full mb-1.5 z-30 w-56 max-h-52 overflow-y-auto bg-white border border-[var(--wf-border)] rounded-2xl shadow-[0_14px_34px_rgba(15,23,42,0.12)] p-1.5 space-y-0.5">
               <div className="px-2.5 py-1 text-[10px] font-medium text-[var(--wf-text-faint)]">

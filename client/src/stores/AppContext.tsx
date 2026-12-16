@@ -249,6 +249,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const toastTimerRef = useRef<number | null>(null);
   const pendingRecallDraftsRef = useRef<Map<string, RecalledDraft>>(new Map());
   const processedBotTriggerIdsRef = useRef<Set<string>>(new Set());
+  const runGroupBotReplyRef = useRef<
+    | ((
+        groupId: string,
+        triggerMsgId: string,
+        triggerText: string,
+        triggerSenderName: string,
+        triggerSenderId?: string,
+      ) => Promise<void>)
+    | null
+  >(null);
   const nextProactiveAtRef = useRef<Map<string, number>>(new Map());
   const proactiveBusyBotsRef = useRef<Set<string>>(new Set());
   const botMemoryTurnCountRef = useRef<Map<string, number>>(new Map());
@@ -894,9 +904,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (candidateBots.length === 0) return;
 
       const { body: plainText } = parseQuotedMessage(unbottedTrigger);
+      const matchText = incomingBot?.combinedText || plainText;
       const groupInfo = groupsRef.current.find((g) => g.id === groupId);
       const otherMemberNames = groupInfo ? groupInfo.members.map((m) => m.nickname) : [];
-      const matched = resolveGroupBotTrigger(plainText, candidateBots, otherMemberNames);
+      const matched = resolveGroupBotTrigger(matchText, candidateBots, otherMemberNames);
       if (!matched) return;
 
       processedBotTriggerIdsRef.current.add(triggerMsgId);
@@ -1014,6 +1025,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
 
           const baseTs = Date.now();
+          let lastSentMsgId: string | null = null;
+          let lastSentContent: string | null = null;
           for (let i = 0; i < bubbles.length; i++) {
             const bubble = bubbles[i];
             if (!bubble) continue;
@@ -1025,9 +1038,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               await sleep(pauseMs);
             }
             const replyMsgId = makeClientMsgId();
+            const isLastBubble = i === bubbles.length - 1;
             const bubbleMeta: BotMessageMeta = {
               ...botMeta,
-              ...(i < bubbles.length - 1 ? { partial: true } : {}),
+              ...(isLastBubble
+                ? bubbles.length > 1
+                  ? { combinedText: bubbles.join('\n') }
+                  : {}
+                : { partial: true }),
             };
             const content = encodeBotMessage(bubbleMeta, bubble);
             const sentOk = wsClient.sendMessage({
@@ -1058,7 +1076,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               '#07C160',
               false,
             );
+            lastSentMsgId = replyMsgId;
+            lastSentContent = content;
             await reloadLocalConversationsAndMessages();
+          }
+
+          if (lastSentMsgId && lastSentContent) {
+            const hasLocalPeerBot = groupBots.some(
+              (b) =>
+                b.id !== matched.bot.id &&
+                nextChainDepth <= Math.max(0, b.botToBotMaxRounds ?? 0),
+            );
+            if (hasLocalPeerBot) {
+              const relayId = lastSentMsgId;
+              const relayContent = lastSentContent;
+              const relayName = matched.bot.name;
+              window.setTimeout(() => {
+                void runGroupBotReplyRef.current?.(
+                  groupId,
+                  relayId,
+                  relayContent,
+                  relayName,
+                  me.id,
+                );
+              }, 450);
+            }
           }
 
           if (isOwnerMessage && matched.bot.memoryAutoUpdate) {
@@ -1115,6 +1157,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setConvBotBusy,
     ],
   );
+  runGroupBotReplyRef.current = runGroupBotReply;
 
   const scheduleNextProactive = useCallback((bot: AiBotConfig) => {
     const minM = Math.max(5, Number(bot.proactiveMinMinutes) || 45);
@@ -1329,12 +1372,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               );
             }
             const replyMsgId = makeClientMsgId();
+            const isLastBubble = i === bubbles.length - 1;
             const meta: BotMessageMeta = {
               botId: bot.id,
               name: bot.name,
               avatarColor: bot.avatarColor,
               chainDepth: 1,
-              ...(i < bubbles.length - 1 ? { partial: true } : {}),
+              ...(isLastBubble
+                ? bubbles.length > 1
+                  ? { combinedText: bubbles.join('\n') }
+                  : {}
+                : { partial: true }),
             };
             const content = encodeBotMessage(meta, bubble);
             const sentOk = wsClient.sendMessage({

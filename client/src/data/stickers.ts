@@ -211,6 +211,7 @@ export interface BotMessageMeta {
   avatarColor?: string;
   chainDepth?: number;
   partial?: boolean;
+  combinedText?: string;
 }
 
 const BOT_PREFIX = '[liyu_bot:';
@@ -248,6 +249,10 @@ export function parseBotMessage(content: string): {
               ? parsed.chainDepth
               : undefined,
           partial: typeof parsed.partial === 'boolean' ? parsed.partial : undefined,
+          combinedText:
+            typeof parsed.combinedText === 'string' && parsed.combinedText.trim()
+              ? parsed.combinedText
+              : undefined,
         },
         body,
       };

@@ -3,6 +3,7 @@ import { Check, Copy } from 'lucide-react';
 
 interface MarkdownMessageProps {
   content: string;
+  highlightMentions?: boolean;
 }
 
 const CodeBlock: React.FC<{ language: string; code: string }> = ({
@@ -57,7 +58,45 @@ function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
 }
 
-function renderInline(text: string): React.ReactNode[] {
+function renderPlainWithMentions(
+  segment: string,
+  highlightMentions: boolean,
+  keyPrefix: string,
+): React.ReactNode {
+  if (!highlightMentions || !segment.includes('@')) return segment;
+  const mentionRe =
+    /(^|[\s，。！？：:,.!?、([（【])(@(?:所有人|[^\s@，。！？：:,.!?、)\]）】]{1,24}))/g;
+  const out: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  let idx = 0;
+
+  while ((m = mentionRe.exec(segment)) !== null) {
+    if (m.index > lastIdx) {
+      out.push(segment.slice(lastIdx, m.index));
+    }
+    if (m[1]) {
+      out.push(m[1]);
+    }
+    out.push(
+      <span
+        key={`${keyPrefix}_m_${idx++}`}
+        className="font-semibold text-[var(--wf-accent)]"
+      >
+        {m[2]}
+      </span>,
+    );
+    lastIdx = m.index + m[0].length;
+  }
+
+  if (lastIdx === 0) return segment;
+  if (lastIdx < segment.length) {
+    out.push(segment.slice(lastIdx));
+  }
+  return out;
+}
+
+function renderInline(text: string, highlightMentions = false): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const tokenRe =
     /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[[^\]]+\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<]+[^\s<.,;:!?"')\]}])/g;
@@ -67,7 +106,13 @@ function renderInline(text: string): React.ReactNode[] {
 
   while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIdx) {
-      nodes.push(text.slice(lastIdx, match.index));
+      nodes.push(
+        renderPlainWithMentions(
+          text.slice(lastIdx, match.index),
+          highlightMentions,
+          `pre_${key++}`,
+        ),
+      );
     }
     const tok = match[0];
     if (tok.startsWith('`') && tok.endsWith('`') && tok.length >= 2) {
@@ -135,7 +180,13 @@ function renderInline(text: string): React.ReactNode[] {
   }
 
   if (lastIdx < text.length) {
-    nodes.push(text.slice(lastIdx));
+    nodes.push(
+      renderPlainWithMentions(
+        text.slice(lastIdx),
+        highlightMentions,
+        `tail_${key++}`,
+      ),
+    );
   }
   return nodes;
 }
@@ -152,7 +203,11 @@ function splitTableCells(line: string): string[] {
   return t.split('|').map((c) => c.trim());
 }
 
-function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNode[] {
+function renderMarkdownBlocks(
+  segment: string,
+  keyPrefix: string,
+  highlightMentions: boolean,
+): React.ReactNode[] {
   const lines = segment.replace(/\r\n/g, '\n').split('\n');
   const elements: React.ReactNode[] = [];
   let i = 0;
@@ -191,7 +246,7 @@ function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNo
           : 'text-[13.5px] font-semibold mt-1.5 mb-0.5';
       elements.push(
         <div key={`${keyPrefix}_h_${blockIdx++}`} className={cls}>
-          {renderInline(headingMatch[2])}
+          {renderInline(headingMatch[2], highlightMentions)}
         </div>,
       );
       i += 1;
@@ -224,7 +279,7 @@ function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNo
                     key={hi}
                     className="px-2.5 py-1.5 text-left font-semibold text-[var(--wf-text)]"
                   >
-                    {renderInline(h)}
+                    {renderInline(h, highlightMentions)}
                   </th>
                 ))}
               </tr>
@@ -237,7 +292,7 @@ function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNo
                 >
                   {headers.map((_, ci) => (
                     <td key={ci} className="px-2.5 py-1.5 text-[var(--wf-text)]">
-                      {renderInline(row[ci] ?? '')}
+                      {renderInline(row[ci] ?? '', highlightMentions)}
                     </td>
                   ))}
                 </tr>
@@ -262,7 +317,7 @@ function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNo
           className="my-1.5 pl-3 border-l-2 border-[var(--wf-accent)]/60 text-[var(--wf-text-muted)] space-y-0.5"
         >
           {quoteLines.map((ql, qi) => (
-            <div key={qi}>{renderInline(ql)}</div>
+            <div key={qi}>{renderInline(ql, highlightMentions)}</div>
           ))}
         </blockquote>,
       );
@@ -283,7 +338,7 @@ function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNo
         >
           {items.map((item, ii) => (
             <li key={ii} className="leading-[1.6]">
-              {renderInline(item)}
+              {renderInline(item, highlightMentions)}
             </li>
           ))}
         </ul>,
@@ -305,7 +360,7 @@ function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNo
         >
           {items.map((item, ii) => (
             <li key={ii} className="leading-[1.6]">
-              {renderInline(item)}
+              {renderInline(item, highlightMentions)}
             </li>
           ))}
         </ol>,
@@ -337,7 +392,7 @@ function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNo
         {paraLines.map((pl, pi) => (
           <React.Fragment key={pi}>
             {pi > 0 && <br />}
-            {renderInline(pl)}
+            {renderInline(pl, highlightMentions)}
           </React.Fragment>
         ))}
       </p>,
@@ -347,7 +402,10 @@ function renderMarkdownBlocks(segment: string, keyPrefix: string): React.ReactNo
   return elements;
 }
 
-export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => {
+export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
+  content,
+  highlightMentions = false,
+}) => {
   const normalized = content.replace(/\r\n/g, '\n');
   const fenceRe = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
   const parts: React.ReactNode[] = [];
@@ -361,6 +419,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => 
         ...renderMarkdownBlocks(
           normalized.slice(lastIdx, match.index),
           `seg_${segIdx++}`,
+          highlightMentions,
         ),
       );
     }
@@ -376,7 +435,11 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => 
 
   if (lastIdx < normalized.length) {
     parts.push(
-      ...renderMarkdownBlocks(normalized.slice(lastIdx), `seg_${segIdx++}`),
+      ...renderMarkdownBlocks(
+        normalized.slice(lastIdx),
+        `seg_${segIdx++}`,
+        highlightMentions,
+      ),
     );
   }
 
